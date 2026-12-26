@@ -181,6 +181,48 @@ class DiffGuardTests(unittest.TestCase):
         self.assertEqual(down.apply(), "Die Straße")
         self.assertTrue(any(h.orig_text == "Straße" and not h.enabled for h in down.hunks))
 
+    def test_short_word_typos_allowed_while_rewrites_and_acronyms_stay_blocked(self) -> None:
+        # Missing letter, doubled letter, missing inner vowel, and umlaut+typo combinations.
+        orig = (
+            "hall ich frage wan das kan und vielen dan fr die grose hilfe "
+            "fure die ide mit ein par tipps laueft es schon derr test"
+        )
+        model = (
+            "Hallo, ich frage, wann das kann und vielen Dank für die Größe Hilfe "
+            "für die Idee mit ein paar Tipps läuft es schon der Test."
+        )
+        plan = build_plan(orig, model)
+        self.assertEqual(plan.apply(), model)
+        by_orig = {h.orig_text: h for h in plan.hunks if h.orig_text}
+        for word in ("hall", "wan", "kan", "dan", "fr", "grose", "fure", "ide", "par", "laueft", "derr"):
+            self.assertEqual(by_orig[word].kind, "typo", word)
+            self.assertTrue(by_orig[word].enabled, word)
+
+        # Single-char diacritic upgrades (including 3-letter words), never downgrades.
+        self.assertEqual(build_plan("danke fur alles", "Danke für alles").apply(), "Danke für alles")
+        self.assertEqual(build_plan("danke für alles", "Danke fur alles").apply(), "Danke für alles")
+
+        # German das/dass, den/denn, wen/wenn doubled-letter spelling fixes.
+        self.assertEqual(
+            build_plan("ich glaube das er den fehler findet wen es klappt", "Ich glaube, dass er denn Fehler findet, wenn es klappt.").apply(),
+            "Ich glaube, dass er denn Fehler findet, wenn es klappt.",
+        )
+
+        # Colloquialisms, meaning-changing short words, and acronyms remain blocked.
+        for src, bad, expected in (
+            ("das is gut", "Das ist gut.", "Das is gut."),
+            ("ich geh los", "Ich gehe los.", "Ich geh los."),
+            ("ein test", "Eine Test", "ein Test"),
+            ("er hat zeit", "Er halt Zeit.", "Er hat Zeit."),
+            ("wir testen das", "Wird testen das.", "wir testen das."),
+            ("der WAN port", "Der wann Port", "Der WAN Port"),
+            ("Dr mueller", "der Müller", "Dr Müller"),
+            ("der PR fehlt", "Der per fehlt", "Der PR fehlt"),
+            ("the bug you found", "They bug your found", "the bug you found"),
+        ):
+            with self.subTest(src=src, bad=bad):
+                self.assertEqual(build_plan(src, bad).apply(), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

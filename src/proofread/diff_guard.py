@@ -31,6 +31,28 @@ _PROTECTED_PATTERNS = (
 _CONTRACTION_ENDINGS = {"t", "re", "ve", "ll", "d", "m"}
 _BEFORE_APOSTROPHE_S = {"it", "that", "what", "there", "here", "who", "let", "he", "she", "how", "where", "when"}
 
+_VOWELS = frozenset("aeiouyäöü")
+_GERMAN_SPECIAL = frozenset("äöüß")
+_DIACRITIC_ASCII = str.maketrans("äöüß", "aous")
+
+# Common 3-letter DE/EN words and colloquialisms where adding one letter often
+# changes meaning or formality (e.g. "hab -> habe", "ein -> eine", "hat -> halt",
+# "wir -> wird", "the -> they", "you -> your"). Doubled-letter fixes like
+# "das -> dass", "den -> denn", "wen -> wenn" are handled separately.
+_PROTECTED_SHORT_WORDS = frozenset({
+    "hab", "geh", "seh", "sag", "hol", "leg", "ruf", "bau", "las", "nix",
+    "ein", "der", "die", "das", "den", "dem", "des", "und", "mit", "von",
+    "auf", "aus", "bei", "für", "vor", "hat", "ist", "war", "bin", "bis",
+    "wir", "ihr", "mir", "dir", "sie", "was", "wer", "wie", "wem", "wen",
+    "nur", "mal", "nie", "oft", "nun", "hin", "her", "weg", "als", "zum",
+    "zur", "ins", "ans", "neu", "alt", "gut", "rot", "los", "eng", "nah",
+    "the", "and", "for", "not", "you", "are", "but", "all", "any", "can",
+    "had", "has", "her", "his", "him", "how", "its", "let", "may", "new",
+    "now", "old", "one", "our", "out", "own", "put", "run", "say", "see",
+    "set", "she", "too", "two", "use", "was", "way", "who", "why", "yes",
+    "yet",
+})
+
 _TOKEN_RE = re.compile(r"\r?\n|[ \t]+|[^\W_]+|_|[^\s\w]", re.UNICODE)
 
 
@@ -217,10 +239,46 @@ def _is_umlaut_or_eszett_fix(orig: str, new: str) -> bool:
         return False
     # Allow normalizing ASCII digraphs (ae/oe/ue/ss) into proper German ä/ö/ü/ß,
     # but do not silently downgrade existing ä/ö/ü/ß back to ASCII.
-    german_chars = set("äöüß")
-    orig_german = sum(1 for c in ol if c in german_chars)
-    new_german = sum(1 for c in nl if c in german_chars)
+    orig_german = sum(1 for c in ol if c in _GERMAN_SPECIAL)
+    new_german = sum(1 for c in nl if c in _GERMAN_SPECIAL)
     return new_german >= orig_german
+
+
+def _is_diacritic_upgrade(orig: str, new: str) -> bool:
+    """Allow upgrading bare a/o/u/s to ä/ö/ü/ß (e.g. 'fur' -> 'für', 'grose' -> 'Größe')."""
+    ol, nl = orig.lower(), new.lower()
+    if len(ol) != len(nl) or len(ol) < 3 or ol == nl:
+        return False
+    if ol.translate(_DIACRITIC_ASCII) != nl.translate(_DIACRITIC_ASCII):
+        return False
+    return all(a == b or (a in "aous" and b in _GERMAN_SPECIAL) for a, b in zip(ol, nl))
+
+
+def _is_doubled_letter_fix(a: str, b: str) -> bool:
+    """True when one word is the other with a single adjacent duplicate added/removed."""
+    if abs(len(a) - len(b)) != 1:
+        return False
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    for idx in range(1, len(long)):
+        if long[idx] == long[idx - 1] and long[:idx] + long[idx + 1 :] == short:
+            return True
+    return False
+
+
+def _is_missing_inner_vowel(orig_word: str, new_word: str) -> bool:
+    """Allow obvious 2->3 missing-vowel typos (e.g. 'fr' -> 'für', 'fr' -> 'for')."""
+    if not orig_word.islower():
+        return False
+    ol, nl = orig_word, new_word.lower()
+    return (
+        len(ol) == 2
+        and len(nl) == 3
+        and ol[0] not in _VOWELS
+        and ol[1] not in _VOWELS
+        and nl[0] == ol[0]
+        and nl[2] == ol[1]
+        and nl[1] in _VOWELS
+    )
 
 
 def _is_allowed_typo(orig_word: str, new_word: str) -> tuple[bool, str]:
@@ -228,29 +286,49 @@ def _is_allowed_typo(orig_word: str, new_word: str) -> tuple[bool, str]:
     ol, nl = orig_word.lower(), new_word.lower()
     if ol == nl:
         return False, ""
-    if fold_german(ol) == fold_german(nl):
+    fol, fnl = fold_german(ol), fold_german(nl)
+    if fol == fnl:
         if _is_umlaut_or_eszett_fix(orig_word, new_word):
             return True, "umlaut/eszett"
         return False, "umlaut-downgrade"
     # Guard against digit changes (e.g., usb3 -> usb4, 2080 -> 3080).
     if any(c.isdigit() for c in ol) or any(c.isdigit() for c in nl):
         return False, "contains-digits"
+    if _is_diacritic_upgrade(orig_word, new_word):
+        return True, "umlaut/eszett"
+    if _is_missing_inner_vowel(orig_word, new_word):
+        return True, "edit-distance-1"
     max_len = max(len(ol), len(nl))
     min_len = min(len(ol), len(nl))
     if min_len <= 2:
         return False, "short-word"
+    no_umlaut_downgrade = sum(1 for c in nl if c in _GERMAN_SPECIAL) >= sum(1 for c in ol if c in _GERMAN_SPECIAL)
     if min_len == 3 and max_len == 3:
         if _is_adjacent_transposition(ol, nl):
             return True, "transposition"
         return False, "short-word-sub"
     dist = damerau_levenshtein(ol, nl)
+    if min_len == 3 and max_len == 4:
+        # Umlaut/ß + transposition (e.g. "fure" -> "für").
+        if no_umlaut_downgrade and _is_adjacent_transposition(fol, fnl):
+            return True, "transposition"
+        if dist == 1:
+            if orig_word.isupper():
+                return False, "short-word"
+            if _is_doubled_letter_fix(ol, nl):
+                return True, "edit-distance-1"
+            if len(ol) == 3 and len(nl) == 4 and ol not in _PROTECTED_SHORT_WORDS and nl != ol + "e":
+                return True, "edit-distance-1"
+        return False, f"edit-distance-{dist}"
+    eff_dist = min(dist, damerau_levenshtein(fol, fnl)) if no_umlaut_downgrade else dist
+    eff_max = max(len(fol), len(fnl)) if eff_dist < dist else max_len
     if max_len <= 5:
-        if dist == 1 and min_len >= 4:
+        if eff_dist == 1 and min_len >= 4:
             return True, "edit-distance-1"
         return False, f"edit-distance-{dist}"
     # Words of length >= 6: allow edit distance <= 2 if <= 35% of word length.
-    if dist <= 2 and (dist / max_len) <= 0.35:
-        return True, f"edit-distance-{dist}"
+    if eff_dist <= 2 and (eff_dist / eff_max) <= 0.35:
+        return True, f"edit-distance-{eff_dist}"
     return False, f"edit-distance-{dist}"
 
 
