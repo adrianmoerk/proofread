@@ -1,0 +1,209 @@
+# Configuration
+
+`proofread` reads one JSON file:
+
+```
+$XDG_CONFIG_HOME/proofread/config.json    (usually ~/.config/proofread/config.json)
+```
+
+`proofread setup` writes it for you. `PROOFREAD_CONFIG` or `--config FILE` can point to
+another file. Without a file, `proofread` expects the `proofread-llm` service of the
+NixOS module on `http://127.0.0.1:18475/v1`.
+
+`proofread --check-health` shows which servers answer, and names mistakes in the file.
+
+## Example
+
+```json
+{
+  "endpoints": [
+    {
+      "name": "ollama",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "gemma4:e2b"
+    }
+  ],
+  "prompt_preset": "de-en",
+  "desktop": "auto",
+  "paste_mode": "auto"
+}
+```
+
+## Settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `endpoints` | the local service | servers to ask, see [below](#servers) |
+| `prompt_preset` | `"de-en"` | `"de-en"`: German with English technical terms, `"de"`: German, `"en"`: English, `"custom"`: your own instruction |
+| `system_prompt` | – | the instruction for `"custom"` |
+| `system_prompt_file` | – | a text file with the instruction, if `system_prompt` is empty |
+| `desktop` | `"auto"` | `"niri"`, `"hyprland"`, `"sway"`, `"kde"`, `"gnome"` or `"x11"`, if the detection is wrong |
+| `paste_mode` | `"auto"` | how the corrected text gets back, see [below](#replacing-or-copying) |
+| `blocked_apps` | `[]` | more apps to leave alone, as parts of their window class. Common password managers are always blocked. |
+| `max_input_chars` | `3500` | longer texts are refused |
+| `request_timeout_s` | `30` | upper limit for every endpoint's `timeout_s` |
+| `paste_delay_ms` | `120` | wait before pasting. Raise it if the text sometimes doesn't arrive. |
+| `clipboard_restore_delay_ms` | `250` | wait after pasting, before the old clipboard content comes back. Raise it if the old content is pasted instead of the correction. |
+
+An empty value or `null` means the default. Unknown keys are ignored.
+
+### Replacing or copying
+
+- `"auto"`: replace the text where that is possible and safe. Everywhere else, copy the
+  corrected text and say so in the popup. [desktops.md](desktops.md) lists what works where.
+- `"clipboard-safe"`: never press any keys. Take the highlighted text, or else what you
+  copied, and copy the result.
+- `"type"`: like `"auto"`, but stop with an explanation where no keys can be pressed.
+
+### Your own instruction
+
+```json
+{
+  "prompt_preset": "custom",
+  "system_prompt_file": "~/.config/proofread/prompt.txt"
+}
+```
+
+Keep it short and tell the model to return only the corrected text. The server keeps the
+instruction in its cache, so only the first request after a server start has to read it.
+Changes in wording stay switched off in the popup whatever the instruction says, because
+that check doesn't depend on the model.
+
+The presets only change what the model is told. The popup itself is in German.
+
+## Servers
+
+Any server with an OpenAI-compatible `/v1/chat/completions` works. With several entries,
+`proofread` first asks which ones are up (`health_timeout_s` each) and takes the first one
+that is.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `base_url` | required | address including `/v1` |
+| `model` | `"proofread"` | the name of the model on that server |
+| `name` | the address | shown in messages |
+| `api_key` | – | the key itself. Better use a file. |
+| `api_key_file` | – | a file that contains only the key |
+| `timeout_s` | `20` | how long the server may stay silent. Long answers may take longer. |
+| `health_timeout_s` | `0.6` | how long the check may take. Raise it for servers on the internet. |
+| `disable_thinking` | `true` | ask the model not to think first, which would take seconds |
+| `on_demand` | `false` | the server starts with the first request, so never wake it just to check it. `timeout_s` is then `45` by default. |
+| `ready_file` | – | for `on_demand`: send nothing before this file exists |
+
+These describe the state of the `proofread-llm` service, so that the popup can say why
+nothing answers. The NixOS module and the installer fill them in:
+
+| Key | Meaning |
+| --- | --- |
+| `off_file` | exists while the service is switched off |
+| `weights_file` | the model file; next to it, `<name>.part` is a running download |
+| `weights_bytes` | its full size, for the progress |
+| `backend_file` | exists while the service runs; `cpu-fallback` in it means that the GPU didn't work |
+
+They also protect your texts. While the service is off, any user of the computer could
+listen on its port. So nothing is sent, not even the key, if one of these files says that
+the service isn't running. With `backend_file`, the program on the port must also belong to
+the user who runs the service, to you, or to root.
+
+### Local service
+
+What the NixOS module sets up. The key file is readable for the users in `allowedUsers`.
+
+```json
+{
+  "endpoints": [
+    {
+      "name": "local-proofread",
+      "base_url": "http://127.0.0.1:18475/v1",
+      "model": "proofread",
+      "api_key_file": "/var/lib/proofread-llm/api-key",
+      "off_file": "/var/lib/proofread-llm.off",
+      "backend_file": "/run/proofread-llm/backend"
+    }
+  ]
+}
+```
+
+### Ollama
+
+```sh
+ollama pull gemma4:e2b
+proofread setup --endpoint ollama
+```
+
+```json
+{
+  "endpoints": [
+    { "name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "gemma4:e2b" }
+  ]
+}
+```
+
+Ollama unloads a model after a few idle minutes, so the first check after a break takes
+longer. `OLLAMA_KEEP_ALIVE=-1` in the environment of the Ollama server keeps it loaded. If
+the popup reports a timeout, raise `timeout_s`.
+
+### LM Studio
+
+Start the server in LM Studio, load a model, and use the name that
+`curl http://127.0.0.1:1234/v1/models` shows.
+
+```json
+{
+  "endpoints": [
+    { "name": "lm-studio", "base_url": "http://127.0.0.1:1234/v1", "model": "google/gemma-4-e2b" }
+  ]
+}
+```
+
+### vLLM or a remote server
+
+```json
+{
+  "endpoints": [
+    {
+      "name": "remote",
+      "base_url": "https://llm.example.org/v1",
+      "model": "gemma-4-e2b",
+      "api_key_file": "~/.config/proofread/remote-key",
+      "timeout_s": 40,
+      "health_timeout_s": 3
+    },
+    { "name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "gemma4:e2b" }
+  ]
+}
+```
+
+Your texts then leave this computer. Use `https`: over `http` both the texts and the key
+can be read on the way. The key is only ever sent to the configured address, because
+redirects aren't followed and proxy settings are ignored.
+
+`proofread` sends a few extra parameters that save time with llama-server, vLLM and
+Ollama. If a server rejects them, it asks again without them.
+
+## Environment variables
+
+They replace the servers from the file. All other settings stay.
+
+| Variable | Meaning |
+| --- | --- |
+| `PROOFREAD_BASE_URL` | address including `/v1`; the other variables only count together with it |
+| `PROOFREAD_MODEL` | name of the model (default `proofread`) |
+| `PROOFREAD_API_KEY`, `PROOFREAD_API_KEY_FILE` | the key, or a file with it |
+| `PROOFREAD_TIMEOUT` | like `timeout_s` (default `25`) |
+| `PROOFREAD_DISABLE_THINKING` | `0` lets the model think first |
+| `PROOFREAD_OFF_FILE`, `PROOFREAD_WEIGHTS_FILE`, `PROOFREAD_BACKEND_FILE` | like `off_file`, `weights_file` and `backend_file`. The service sets them for its `proofread --warm-up`. |
+| `PROOFREAD_CONFIG` | path of `config.json` |
+| `GSK_RENDERER` | how GTK draws the popup (default `cairo`, which leaves the GPU to the model) |
+
+For the zsh widget, `PROOFREAD_POPUP` can name another command than `proofread-popup`.
+
+## Programs and exit codes
+
+| Program | Reads | Writes | Exit code |
+| --- | --- | --- | --- |
+| `proofread [TEXT]` | the arguments or stdin | the text with all safe changes | `0` done, `1` error, `2` too long |
+| `proofread-popup` | stdin | the text you accepted | `0` changed, `3` unchanged or cancelled, `1` error (the reason is on stderr) |
+| `proofread-desktop` | the active window | the active window or the clipboard | `0` done or refused for safety, `1` error (shown as a notification) |
+
+`proofread-wayland` is another name for `proofread-desktop`.

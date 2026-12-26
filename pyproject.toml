@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proofread"
+version = "0.1.0"
+description = "Local German/English proofreading for any text field, with a review popup"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+# GTK 4.12 or newer and its GObject introspection data come from the distribution.
+dependencies = ["PyGObject>=3.46"]
+classifiers = [
+  "Environment :: X11 Applications :: GTK",
+  "Natural Language :: German",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Text Processing :: Linguistic",
+]
+
+[project.scripts]
+proofread = "proofread.cli:main"
+proofread-popup = "proofread.popup_cli:main"
+proofread-desktop = "proofread.desktop_cli:main"
+proofread-wayland = "proofread.desktop_cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
