@@ -43,7 +43,7 @@ And the popup in Home Manager:
 ```nix
 programs.proofread = {
   enable = true;
-  zsh.enable = true;    # Ctrl+X P corrects the command line
+  zsh.enable = true;    # Ctrl+X, then p, corrects the command line
   neovim.enable = true; # <leader>p opens the popup, <leader>P corrects right away
 };
 ```
@@ -54,9 +54,13 @@ shows the progress, and the server starts by itself afterwards.
 
 ## Keybinds
 
-Super+P proofreads the selected text, Super+Shift+P the whole text field. Change them
-with `programs.proofread.keybinds.selection` and `.field`, for example to
-`"Ctrl+Alt+P"`, or to `null` for none.
+Change them, for example to `"Ctrl+Alt+P"`, or to `null` for none:
+
+| Option of `programs.proofread.keybinds` | Default | |
+| --- | --- | --- |
+| `selection` | `"Super+P"` | review the selected text |
+| `field` | `"Super+Shift+P"` | review the whole text field |
+| `quick` | `"Super+Alt+P"` | correct the selected text at once, see [Quick apply](desktops.md#quick-apply) |
 
 | Desktop | What to do |
 | --- | --- |
@@ -83,6 +87,22 @@ users.users.alice.extraGroups = ["ydotool"];
 This lets every program you start press keys in any other. Read
 [dotool and ydotool](desktops.md#dotool-and-ydotool) first.
 
+## Faster popup
+
+```nix
+programs.proofread.daemon.enable = true;
+```
+
+This runs `proofread-daemon` as a service of your user. It keeps the app loaded, so that the
+keybinds open the popup sooner. It is off by default, and everything works without it too. The service
+starts with `graphical-session.target`, so your desktop has to start that. GNOME, KDE Plasma
+and niri do, and so do Hyprland and Sway if Home Manager manages them.
+
+```sh
+proofread-daemon --status
+journalctl --user -u proofread-daemon -b # its log
+```
+
 ## Another prompt or server
 
 ```nix
@@ -101,7 +121,10 @@ programs.proofread = {
   ];
 
   # Everything else from docs/config.md
-  extraSettings.paste_mode = "clipboard-safe";
+  extraSettings = {
+    ui_language = "en"; # language of the popup: "auto" (default), "de" or "en"
+    paste_mode = "clipboard-safe";
+  };
 };
 ```
 
@@ -127,9 +150,15 @@ expects the server at its standard address. If you changed `port`, set `endpoint
 | `package` | release for `backend` | your own llama.cpp, see below |
 | `port` | `18475` | on 127.0.0.1 only |
 | `threads` | llama.cpp decides | CPU threads |
-| `contextSize` | `4096` | in tokens, for the instruction, the text and its correction together |
+| `contextSize` | `4096` | in tokens, for the instruction, the text and its correction together. On a GPU, each of the `parallel` requests gets this much. |
+| `parallel` | `null`: 4 | how many requests a GPU works on at the same time. Each one needs memory for its context, so `1` saves some. The CPU always does one after the other. |
+| `specNgramN` | `null`: 1 | how many tokens must repeat before the server guesses from your text how the correction goes on |
+| `specNgramM` | `null`: 3 on the CPU, 8 on a GPU | how many tokens it guesses at once |
 | `promptPreset`, `systemPrompt` | `"de-en"` | the instruction to read at start, see above |
 | `autoStart` | `true` | start at boot |
+
+The two `specNgram` options only change the speed, not the result (speculative decoding). A
+wrong guess costs time, so compare with `proofread --bench` before and after.
 
 `proofread-llm-off` frees the memory and keeps the server off, also after a reboot or a
 rebuild. `proofread-llm-on` starts it again. Both ask for your sudo password.

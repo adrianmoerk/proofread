@@ -5,14 +5,21 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import sys
 
 from .bench import run_bench, warm_up
-from .client import ProofreadClientError, check_endpoint_health, proofread_with_fallback
-from .config import ConfigError, EndpointConfig, ProofreadConfig, checked_base_url, load_config
-from .diff_guard import build_plan
+from .client import (
+    CompletionResult,
+    ProofreadClientError,
+    check_endpoint_health,
+    proofread_with_fallback,
+)
+from .config import ConfigError, EndpointConfig, ProofreadConfig, checked_base_url, config_path, load_config
+from .daemon import send_daemon_request
 from .messages import error_text
+from .review import plan_for
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,6 +96,30 @@ def _check_health(cfg: ProofreadConfig, *, as_json: bool) -> int:
     return 0 if any(r["ok"] for r in rows) else 1
 
 
+def _ask_daemon(text: str, args: argparse.Namespace) -> CompletionResult | None:
+    """The daemon's answer, or None if this process has to ask the server itself.
+
+    PROOFREAD_NO_DAEMON=1 switches it off, like every other PROOFREAD_ variable: the daemon
+    has its own environment and would not see them.
+    """
+    if args.endpoint or args.model or any(k.startswith("PROOFREAD_") and v for k, v in os.environ.items()):
+        return None
+    request = {"command": "check", "text": text}
+    path = config_path(args.config)
+    if path.is_file():
+        request["config"] = str(path.absolute())
+    reply = send_daemon_request(request)
+    if reply is None or reply.get("ok") is not True or not isinstance(reply.get("model_output"), str):
+        return None
+    # Only the model's answer + warning metadata: the review below applies the personal dictionary.
+    return CompletionResult(
+        reply["model_output"],
+        str(reply.get("endpoint")),
+        str(reply.get("model")),
+        warning=reply.get("completion_warning") if isinstance(reply.get("completion_warning"), str) else None,
+    )
+
+
 def _proofread(text: str, cfg: ProofreadConfig, args: argparse.Namespace) -> int:
     if not text.strip():
         if args.as_json:
@@ -100,14 +131,16 @@ def _proofread(text: str, cfg: ProofreadConfig, args: argparse.Namespace) -> int
         print(f"Fehler: Eingabe zu lang ({len(text)} Zeichen, Limit {cfg.max_input_chars}).", file=sys.stderr)
         return 2
 
-    completion = proofread_with_fallback(text, cfg)
-    plan = build_plan(text, completion.text)
+    completion = _ask_daemon(text, args) or proofread_with_fallback(text, cfg)
+    plan = plan_for(text, completion)
     if args.include_rewrites and not plan.suspicious:
         for h in plan.hunks:
             if h.reason != "protected":
                 h.enabled = True
     if args.as_json:
         out = {**plan.to_dict(), "endpoint": completion.endpoint_name, "model": completion.model}
+        if completion.partial:  # "warning" says which part is missing
+            out["partial"] = True
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         sys.stdout.write(plan.apply() + ("\n" if args.text else ""))

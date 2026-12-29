@@ -16,8 +16,8 @@ import sys
 from .config import ConfigError, load_config
 from .desktop import DesktopError, detect, open_windows
 from .desktop.windows import Windows
-from .popup import run_gtk_popup
-from .review import check_loader
+from .popup import preset_loaders, run_gtk_popup
+from .review import LoadTask, check_loader
 
 UNCHANGED = 3
 
@@ -53,10 +53,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Text zu lang ({len(text)} von höchstens {cfg.max_input_chars} Zeichen).", file=sys.stderr)
         return 1
 
-    windows = _open_windows(cfg.desktop)
-    win = windows.active()
+    load = check_loader(text, cfg)
+    task = LoadTask(load).start()  # first, so the model works while the desktop is asked
     try:
-        result = run_gtk_popup(text, check_loader(text, cfg))
+        windows = _open_windows(cfg.desktop)
+        win = windows.active()
+    except BaseException:
+        task.cancel()
+        raise
+    try:
+        result = run_gtk_popup(
+            text,
+            load,
+            task=task,
+            make_loader=preset_loaders(text, cfg),
+            current_preset=cfg.prompt_preset,
+            ui_language=cfg.ui_language,
+        )
     except Exception as exc:
         print(f"Schreibprüfung: {exc}", file=sys.stderr)
         return 1

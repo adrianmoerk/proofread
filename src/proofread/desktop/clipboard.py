@@ -7,15 +7,18 @@ from dataclasses import dataclass
 from .run import capture, output, succeeds
 
 _NOT_CONTENT = ("SAVE_TARGETS", "TARGETS", "TIMESTAMP", "MULTIPLE", "DELETE")
+_TEXT_TYPES = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain")
+# The tools can put back only one type. Copied files are more than a list of their names, but
+# HTML comes after plain text: on its own, a terminal would paste its tags.
 _PREFERRED_TYPES = (
+    "x-special/gnome-copied-files",
+    "text/uri-list",
     "text/plain;charset=utf-8",
     "text/plain",
     "UTF8_STRING",
-    "image/png",
     "text/html",
-    "text/uri-list",
+    "image/png",
 )
-_TEXT_TYPES = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain")
 MAX_BACKUP_BYTES = 10 * 1024 * 1024
 
 
@@ -36,12 +39,21 @@ def _is_sensitive(types: list[str]) -> bool:
     return any("password" in t.lower() or "secret" in t.lower() for t in types)
 
 
+def _best_type(content: list[str]) -> str:
+    # Browsers offer an image together with HTML that only links to it.
+    if "image/png" in content and not any(t in content for t in (*_PREFERRED_TYPES[:2], *_TEXT_TYPES)):
+        return "image/png"
+    return next((t for t in _PREFERRED_TYPES if t in content), content[0] if content else "")
+
+
 class Clipboard:
     """Shared logic; the subclasses only know their tool."""
 
     # Whether the tool lists the offered types. Without them a password can't be told
     # from normal text, so nothing may be read, overwritten or restored automatically.
     can_inspect = True
+    # What set_marker() wrote last. It may be marked like a password, but is none.
+    _marker = ""
 
     def _types(self, *, primary: bool = False) -> tuple[list[str], str]:
         """(offered types, error message)."""
@@ -66,7 +78,7 @@ class Clipboard:
         if _is_sensitive(types):
             return Snapshot(ok=True, sensitive=True)
         content = [t for t in types if not t.startswith(_NOT_CONTENT)]
-        chosen = next((t for t in _PREFERRED_TYPES if t in content), content[0] if content else "")
+        chosen = _best_type(content)
         if not chosen:
             return Snapshot(ok=False, error="Unbekannter Zwischenablage-Typ")
         data = self._read(chosen, timeout=2.0)
@@ -76,7 +88,12 @@ class Clipboard:
             return Snapshot(ok=False, error=f"Zwischenablage größer als {MAX_BACKUP_BYTES // (1024 * 1024)} MB")
         return Snapshot(ok=True, mime_type=chosen, data=data)
 
+    def holds_secret(self) -> bool:
+        """Whether a password is in the clipboard now, without reading it."""
+        return _is_sensitive(self._types()[0])
+
     def restore(self, snapshot: Snapshot) -> None:
+        self._marker = ""
         if not snapshot.ok or snapshot.sensitive:
             return
         if snapshot.was_empty:
@@ -87,17 +104,33 @@ class Clipboard:
     def text(self, *, primary: bool = False) -> str:
         """The text in the clipboard, or in the primary selection (what is highlighted)."""
         types, error = self._types(primary=primary)
-        if error or _is_sensitive(types):
+        sensitive = _is_sensitive(types)
+        if error or (sensitive and (primary or not self._marker)):
             return ""
         known = [t for t in _TEXT_TYPES if t in types]
         known += [t for t in types if t.lower().startswith("text/plain") or t in ("STRING", "TEXT")]
-        return (self._read(known[0], primary=primary) or b"").decode("utf-8", errors="replace") if known else ""
+        text = (self._read(known[0], primary=primary) or b"").decode("utf-8", errors="replace") if known else ""
+        return "" if sensitive and text != self._marker else text
+
+    def highlighted(self) -> str | None:
+        """The primary selection, or None if there is no way to know what is highlighted."""
+        types, error = self._types(primary=True)
+        return None if error or _is_sensitive(types) else self.text(primary=True)
 
     def set_text(self, text: str) -> bool:
+        self._marker = ""
         return self._write(text.encode("utf-8"), "text/plain;charset=utf-8")
+
+    def set_marker(self, marker: str) -> bool:
+        """Like set_text(), for text that only shows whether the app has copied something.
+        Where it's possible, clipboard managers are told not to keep it."""
+        self._marker = marker
+        return self._write(marker.encode("utf-8"), "text/plain;charset=utf-8")
 
 
 class WlClipboard(Clipboard):
+    _knows_sensitive = True  # until wl-copy turns out to be too old for --sensitive
+
     def _types(self, *, primary: bool = False) -> tuple[list[str], str]:
         done = capture(["wl-paste", *(["--primary"] if primary else []), "--list-types"])
         if done is None:
@@ -115,6 +148,15 @@ class WlClipboard(Clipboard):
 
     def _write(self, data: bytes, mime_type: str) -> bool:
         return succeeds(["wl-copy", "--type", mime_type], data=data)
+
+    def set_marker(self, marker: str) -> bool:
+        if self._knows_sensitive:
+            self._marker = marker
+            argv = ["wl-copy", "--sensitive", "--type", "text/plain;charset=utf-8"]
+            if succeeds(argv, data=marker.encode("utf-8")):
+                return True
+            self._knows_sensitive = False
+        return super().set_marker(marker)
 
     def clear(self) -> bool:
         return succeeds(["wl-copy", "--clear"])

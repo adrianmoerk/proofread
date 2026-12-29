@@ -2,26 +2,38 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field, replace
+import glob
+import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 import urllib.parse
 
 from .config import EndpointConfig, ProofreadConfig
+from .diff_guard import sanitize_model_output
 from .prompts import DEFAULT_PRESET, PRESETS
+
+# Without any logging setup, Python prints warnings to stderr.
+_log = logging.getLogger(__name__)
 
 # How long to wait for a server that is up but still loading its model.
 STARTUP_WAIT_S = 45.0
 _STARTUP_POLL_S = 0.25
 # Upper bound for one answer; the endpoint timeout only limits silence.
 _MAX_ANSWER_S = 180.0
+# Corrected paragraphs to remember, so a second check only sends what changed.
+_CACHE_SIZE = 256
 
 
 class ProofreadClientError(RuntimeError):
@@ -50,6 +62,13 @@ class _ServerStarting(Exception):
 
 class _UnknownParameter(Exception):
     """The server doesn't accept one of the optional parameters."""
+
+
+class _TooLong(ProofreadClientError):
+    """This text doesn't fit. Shorter ones still can."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, kind="too-long")
 
 
 class CancelToken:
@@ -96,6 +115,8 @@ class Progress:
 
     phase: str
     fraction: float = 0.0
+    # The corrected text so far, from its beginning. Usually ends in the middle of a word.
+    text: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,6 +126,12 @@ class CompletionResult:
     model: str
     timings: dict[str, Any] = field(default_factory=dict)
     backend_note: str = ""
+    # Set when some paragraphs couldn't be checked; `text` has them unchanged.
+    warning: str = ""
+
+    @property
+    def partial(self) -> bool:
+        return bool(self.warning)
 
 
 def _estimate_max_tokens(text: str) -> int:
@@ -203,13 +230,24 @@ def _check_listener(ep: EndpointConfig, sock: socket.socket) -> None:
         raise ProofreadClientError(f"{ep.name}: Port {port} gehört einem anderen Benutzer ({who})", kind="foreign")
 
 
+def _has_gpu() -> bool:
+    return bool(glob.glob("/dev/dri/renderD*")) or os.path.exists("/dev/nvidia0")
+
+
 def backend_note(ep: EndpointConfig) -> str:
-    """Say when the server fell back to the CPU, else return an empty string."""
+    """Say when the server uses the CPU although a GPU could do it, else return an empty string.
+
+    Stands next to the model name in the popup, so it must stay short.
+    """
     try:
         backend = Path(ep.backend_file).read_text(encoding="utf-8").strip() if ep.backend_file else ""
     except OSError:
         return ""
-    return "CPU statt GPU" if backend == "cpu-fallback" else ""
+    if backend == "cpu-fallback":
+        return "CPU statt GPU"
+    if backend == "cpu" and _has_gpu():
+        return "CPU, GPU möglich (vulkan)"
+    return ""
 
 
 def _connect(endpoint: EndpointConfig, timeout_s: float) -> tuple[http.client.HTTPConnection, str]:
@@ -311,14 +349,13 @@ def _read_answer(
     report: Callable[[Progress], None],
 ) -> CompletionResult:
     """Collect a streamed answer, or a plain JSON one from servers without streaming."""
-    parts: list[str] = []
+    answer = ""
     finish_reason = ""
     model = endpoint.model
     timings: dict[str, Any] = {}
 
     if "text/event-stream" in (resp.getheader("Content-Type") or ""):
         deadline = time.monotonic() + _MAX_ANSWER_S
-        written = 0
         for raw in resp:
             token.raise_if_cancelled()
             if time.monotonic() > deadline:
@@ -337,12 +374,11 @@ def _read_answer(
             for choice in chunk.get("choices") or []:
                 piece = (choice.get("delta") or {}).get("content")
                 if piece:
-                    parts.append(str(piece))
-                    written += len(piece)
+                    answer += str(piece)
                 finish_reason = choice.get("finish_reason") or finish_reason
             prompt = chunk.get("prompt_progress") or {}
-            if written:
-                report(Progress("writing", min(1.0, written / max(1, len(text)))))
+            if answer:
+                report(Progress("writing", min(1.0, len(answer) / max(1, len(text))), answer))
             elif prompt.get("total"):
                 report(Progress("reading", min(1.0, prompt.get("processed", 0) / prompt["total"])))
         token.raise_if_cancelled()
@@ -355,18 +391,15 @@ def _read_answer(
         choice = data["choices"][0]
         if choice["message"].get("content") is None:
             raise KeyError("empty content")
-        parts.append(str(choice["message"]["content"]))
+        answer = str(choice["message"]["content"])
         finish_reason = choice.get("finish_reason") or "stop"
         model = str(data.get("model") or model)
         timings = data.get("timings") or {}
 
     if finish_reason == "length":
-        raise ProofreadClientError(
-            f"{endpoint.name}: Antwort wurde am Token-Limit abgeschnitten (Text ggf. kürzen).",
-            kind="too-long",
-        )
+        raise _TooLong(f"{endpoint.name}: Antwort wurde am Token-Limit abgeschnitten (Text ggf. kürzen).")
     return CompletionResult(
-        text="".join(parts),
+        text=answer,
         endpoint_name=endpoint.name,
         model=model,
         timings=timings,
@@ -386,6 +419,32 @@ def _error_message(body: dict) -> str:
 def _without_key(message: str, key: str) -> str:
     """Shorten foreign error text, and never repeat the key a server or library quotes."""
     return (message.replace(key, "…") if key else message)[:200]
+
+
+_OPTIONAL_PARAMETERS = ("return_progress", "cache_prompt", "chat_template_kwargs", "enable_thinking", "reasoning_effort")
+_CONTEXT_OVERFLOW = re.compile(
+    r"exceed_context_size|context[ _](?:size|length|window)|maximum context|\bn_ctx\b|(?:prompt|input) is too long|too many tokens",
+    re.IGNORECASE,
+)
+_PARAMETER_REJECTED = re.compile(
+    r"(?:unknown|unrecognized|unsupported|unexpected|unbekannt\w*)(?! model)|extra (?:inputs|fields)|"
+    r"additional propert|not (?:permitted|supported)|does(?:n't| not) support|not a valid (?:parameter|field)",
+    re.IGNORECASE,
+)
+
+
+def _rejection(detail: str, payload: dict, text: str) -> str:
+    """What a 400 or 422 means: "too-long", "parameter" (worth asking without the extras), or ""."""
+    # Some servers quote the request, and the user's text may contain any of these words.
+    if len(text) >= 12:  # a shorter one could be a part of the message itself
+        for echo in (json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], text):
+            detail = detail.replace(echo, "")
+    if _CONTEXT_OVERFLOW.search(detail):
+        return "too-long"
+    sent = [name for name in _OPTIONAL_PARAMETERS if name in payload or name in payload.get("chat_template_kwargs", {})]
+    if sent and (_PARAMETER_REJECTED.search(detail) or any(name in detail for name in sent)):
+        return "parameter"
+    return ""
 
 
 def _request_once(
@@ -416,7 +475,11 @@ def _request_once(
                 raise _ServerStarting
             message = f"{endpoint.name}: HTTP {resp.status}: {_without_key(detail, key)}"
             if resp.status in (400, 422):
-                raise _UnknownParameter(message)
+                rejection = _rejection(detail, payload, text)
+                if rejection == "too-long":
+                    raise _TooLong(message)
+                if rejection == "parameter":
+                    raise _UnknownParameter(message)
             if resp.status == 404 and "model" in detail.lower():
                 ollama = "ollama" in endpoint.name.lower() or conn.port == 11434
                 command = f"ollama pull {endpoint.model}" if ollama else ""
@@ -453,6 +516,24 @@ def request_correction(
     `timeout_s` limits how long the server may stay silent, not the whole answer,
     so long texts on slow hardware still finish.
     """
+    return _request(text, endpoint, system_prompt, timeout_s, cancel, on_progress, _Dialect())
+
+
+class _Dialect:
+    """How many of the _payloads versions the server has already rejected."""
+
+    rejected = 0
+
+
+def _request(
+    text: str,
+    endpoint: EndpointConfig,
+    system_prompt: str,
+    timeout_s: float | None,
+    cancel: CancelToken | None,
+    on_progress: Callable[[Progress], None] | None,
+    dialect: _Dialect,
+) -> CompletionResult:
     token = cancel or CancelToken()
     report = on_progress or (lambda _progress: None)
 
@@ -473,16 +554,180 @@ def request_correction(
     while True:
         token.raise_if_cancelled()
         try:
-            return _request_once(text, endpoint, payloads[0], key, effective_timeout, token, report)
-        except _UnknownParameter as exc:
-            payloads.pop(0)
-            if not payloads:
-                raise ProofreadClientError(str(exc), kind="http") from exc
+            return _request_once(text, endpoint, payloads[dialect.rejected], key, effective_timeout, token, report)
+        except _UnknownParameter:
+            dialect.rejected += 1  # never the last version, it has no optional parameters
         except _ServerStarting as exc:
             if time.monotonic() >= give_up:
                 raise ProofreadClientError(f"{endpoint.name}: Modell startet noch", kind="starting") from exc
             report(Progress("starting"))
             token.wait(_STARTUP_POLL_S)
+
+
+# A code block between two fence lines, or one or more empty lines. After a comma, as in
+# "Hallo Anna,", the sentence goes on: alone, the next paragraph would get a capital letter.
+_VERBATIM = re.compile(
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})[^`\n]*\n(?:.*\n)*?[ \t]*(?P=fence)[`~]*[ \t]*\r?$|(?<!,)(?:\r?\n[ \t]*)+\r?\n",
+    re.MULTILINE,
+)
+
+
+@dataclass
+class _Part:
+    """A paragraph, or something between paragraphs that is never sent."""
+
+    text: str
+    is_paragraph: bool
+    answer: CompletionResult | None = None
+
+    @property
+    def body(self) -> str:
+        return self.text.strip()
+
+    @property
+    def indent(self) -> str:
+        return self.text[: len(self.text) - len(self.text.lstrip())]
+
+    @property
+    def result(self) -> str:
+        """Models drop the space around a text, so it always comes from the original."""
+        if self.answer is None:
+            return self.text
+        return self.indent + self.answer.text + self.text[len(self.text.rstrip()) :]
+
+
+def split_paragraphs(text: str) -> list[_Part]:
+    """Split into paragraphs, code blocks and empty lines. Joined, they are `text` again."""
+    parts: list[_Part] = []
+
+    def add(piece: str, is_paragraph: bool) -> None:
+        if piece:
+            # A line such as "---" has nothing to correct.
+            parts.append(_Part(piece, is_paragraph and any(ch.isalpha() for ch in piece)))
+
+    end = 0
+    for match in _VERBATIM.finditer(text):
+        add(text[end : match.start()], True)
+        add(match[0], False)
+        end = match.end()
+    add(text[end:], True)
+    return parts
+
+
+_cache: OrderedDict[tuple[str, str, str, str], CompletionResult] = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def clear_cache() -> None:
+    """Forget all corrected paragraphs."""
+    with _cache_lock:
+        _cache.clear()
+
+
+def _cache_get(key: tuple[str, str, str, str]) -> CompletionResult | None:
+    with _cache_lock:
+        if key in _cache:
+            _cache.move_to_end(key)
+        return _cache.get(key)
+
+
+def _cache_put(key: tuple[str, str, str, str], result: CompletionResult) -> None:
+    with _cache_lock:
+        _cache[key] = result
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_SIZE:
+            _cache.popitem(last=False)
+
+
+def _check_paragraphs(
+    parts: list[_Part],
+    endpoint: EndpointConfig,
+    config: ProofreadConfig,
+    token: CancelToken,
+    report: Callable[[Progress], None],
+) -> None:
+    """Fill in the missing answers, one after the other. What is done stays when one fails."""
+    prompt_hash = hashlib.sha256(config.system_prompt.encode("utf-8")).hexdigest()
+    total = sum(len(part.text) for part in parts)
+    dialect = _Dialect()
+    too_long: _TooLong | None = None
+    done, before = "", 0  # the text so far, and how much of the original that covers
+
+    def on_progress(progress: Progress) -> None:
+        # Once there is text, the bar must not go back to reading.
+        phase = "writing" if done and progress.phase == "reading" else progress.phase
+        share = progress.fraction * len(part.text) if progress.phase == "writing" else 0
+        fraction = (before + share) / total if phase == "writing" else progress.fraction
+        report(Progress(phase, fraction, done + part.indent + progress.text if progress.text else done))
+
+    for part in parts:
+        token.raise_if_cancelled()
+        if part.is_paragraph and part.answer is None:
+            key = (endpoint.base_url, endpoint.model, prompt_hash, part.body)
+            part.answer = _cache_get(key)
+            if part.answer is None:
+                timeout_s = min(endpoint.timeout_s, config.request_timeout_s)
+                try:
+                    answer = _request(part.body, endpoint, config.system_prompt, timeout_s, token, on_progress, dialect)
+                except _TooLong as exc:
+                    too_long = too_long or exc
+                else:
+                    if not answer.text.strip():
+                        raise ProofreadClientError(f"{endpoint.name}: leere Antwort", kind="bad-answer")
+                    part.answer = replace(answer, text=sanitize_model_output(part.body, answer.text), timings={})
+                    _cache_put(key, part.answer)
+        done += part.result
+        before += len(part.text)
+        if part.answer:
+            report(Progress("writing", before / total, done))
+    if too_long:
+        raise too_long
+
+
+def _joined(parts: list[_Part], error: ProofreadClientError | None) -> CompletionResult:
+    """The whole text, with the paragraphs that have no answer unchanged."""
+    paragraphs = [part for part in parts if part.is_paragraph]
+    answers = [part.answer for part in paragraphs if part.answer]
+    warning = ""
+    if error is not None:
+        missing = len(paragraphs) - len(answers)
+        warning = f"Nicht alles geprüft: {missing} von {len(paragraphs)} Absätzen sind unverändert ({error})"
+        _log.warning("%s", warning)
+    return replace(answers[-1], text="".join(part.result for part in parts), warning=warning)
+
+
+def _usable_endpoints(
+    endpoints: list[EndpointConfig], token: CancelToken, skipped: list[str]
+) -> Iterator[EndpointConfig]:
+    """The servers that are up, in the configured order; `skipped` gets the others.
+
+    A single one isn't asked first. Several are asked at the same time, so a stopped
+    server costs milliseconds, and never more than one health timeout for all of them.
+    """
+    if len(endpoints) == 1:
+        yield endpoints[0]
+        return
+    pool = ThreadPoolExecutor(max_workers=min(8, len(endpoints)), thread_name_prefix="proofread-health")
+    try:
+        token.raise_if_cancelled()
+        # Never wake an on-demand socket during health pre-probing.
+        probes: list[Future[tuple[bool, str]] | None] = [
+            None if ep.on_demand else pool.submit(check_endpoint_health, ep) for ep in endpoints
+        ]
+        for ep, probe in zip(endpoints, probes):
+            if probe is None:
+                problem = ep.check_ready() or ep.resolve_api_key()[1]
+                ok, detail = not problem, problem
+            else:
+                while not wait([probe], timeout=0.05).done:
+                    token.raise_if_cancelled()
+                ok, detail = probe.result()
+            if ok:
+                yield ep
+            else:
+                skipped.append(f"{ep.name} ({detail})")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def proofread_with_fallback(
@@ -492,56 +737,48 @@ def proofread_with_fallback(
     cancel: CancelToken | None = None,
     on_progress: Callable[[Progress], None] | None = None,
 ) -> CompletionResult:
-    """Try configured endpoints in priority order, picking the first healthy responder."""
+    """Try configured endpoints in priority order, picking the first healthy responder.
+
+    A text with several paragraphs is sent one paragraph at a time. If the servers fail in
+    the middle, the result has the finished ones, and `warning` says what is missing.
+    """
     if not config.endpoints:
         raise ProofreadClientError("In config.json steht kein Server (endpoints).", kind="not-set-up")
-
-    # With several endpoints, ask first which ones are up, so a stopped server costs
-    # milliseconds and not a whole timeout.
-    ordered = list(config.endpoints)
-    if len(ordered) > 1:
-        healthy: list[EndpointConfig] = []
-        skipped: list[str] = []
-        for ep in ordered:
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            if ep.on_demand:
-                # Never wake an on-demand socket during health pre-probing.
-                err = ep.check_ready() or ep.resolve_api_key()[1]
-                if not err:
-                    healthy.append(ep)
-                else:
-                    skipped.append(f"{ep.name} ({err})")
-                continue
-            ok, detail = check_endpoint_health(ep)
-            if ok:
-                healthy.append(ep)
-            else:
-                skipped.append(f"{ep.name} ({detail})")
-        if not healthy:
-            problem = server_problem(ordered[-1])
-            raise ProofreadClientError(
-                "Kein Server erreichbar: " + "; ".join(skipped),
-                kind=problem.kind if problem else _down_kind(ordered[-1]),
-            )
-        ordered = healthy
+    token = cancel or CancelToken()
+    report = on_progress or (lambda _progress: None)
+    parts = split_paragraphs(text)
+    if not any(part.is_paragraph for part in parts):  # only code or numbers
+        first = config.endpoints[0]
+        return CompletionResult(text, first.name, first.model)
 
     errors: list[ProofreadClientError] = []
-    for ep in ordered:
+    skipped: list[str] = []
+    for ep in _usable_endpoints(config.endpoints, token, skipped):
         try:
-            return request_correction(
-                text,
-                ep,
-                system_prompt=config.system_prompt,
-                timeout_s=min(ep.timeout_s, config.request_timeout_s),
-                cancel=cancel,
-                on_progress=on_progress,
-            )
+            if len(parts) == 1:
+                return request_correction(
+                    text,
+                    ep,
+                    system_prompt=config.system_prompt,
+                    timeout_s=min(ep.timeout_s, config.request_timeout_s),
+                    cancel=token,
+                    on_progress=on_progress,
+                )
+            _check_paragraphs(parts, ep, config, token, report)
+            return _joined(parts, None)
         except RequestCancelled:
             raise
         except ProofreadClientError as exc:
             errors.append(exc)
 
+    if not errors:
+        last = config.endpoints[-1]
+        problem = server_problem(last)
+        raise ProofreadClientError(
+            "Kein Server erreichbar: " + "; ".join(skipped), kind=problem.kind if problem else _down_kind(last)
+        )
+    if any(part.answer for part in parts):
+        return _joined(parts, errors[-1])
     if len(errors) == 1:
         raise errors[0]
     raise ProofreadClientError(

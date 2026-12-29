@@ -14,10 +14,13 @@ Usage: scripts/install-linux.sh [options]
                                the Ollama that is already installed, or none
   --gpu vulkan|cuda|cpu        what llama.cpp uses (default: Vulkan if there is a GPU)
   --installer pipx|uv          how to install the app (default: pipx)
+  --preset de-en|de|en         the language of your texts: German with English terms, only
+                               German, or only English (default: asks, or goes by $LANG)
   --desktop NAME               niri, hyprland, sway, kde, gnome or x11 (default: detected)
   --no-deps                    leave the distribution's packages alone
   --no-app                     the app is installed already
   --no-keybinds                don't set up keybinds
+  --no-extras                  don't offer a test, the Neovim plugin and the zsh widget
   --yes                        don't ask, and allow sudo for the packages
   --dry-run                    only show what would happen
   --help
@@ -25,8 +28,8 @@ USAGE
 }
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-backend='' gpu='' installer=pipx desktop=''
-deps=true app=true keybinds=true yes=false dry_run=false
+backend='' gpu='' installer=pipx desktop='' preset=''
+deps=true app=true keybinds=true extras=true yes=false dry_run=false
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -47,19 +50,21 @@ one_of() { # OPTION VALUE ALLOWED...
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --backend | --gpu | --installer | --desktop)
+    --backend | --gpu | --installer | --desktop | --preset)
       [ $# -ge 2 ] || die "$1 needs a value."
       case $1 in
         --backend) one_of "$1" "$2" llama ollama none && backend=$2 ;;
         --gpu) one_of "$1" "$2" vulkan cuda cpu && gpu=$2 ;;
         --installer) one_of "$1" "$2" pipx uv && installer=$2 ;;
         --desktop) one_of "$1" "$2" niri hyprland sway kde gnome x11 && desktop=$2 ;;
+        --preset) one_of "$1" "$2" de-en de en && preset=$2 ;;
       esac
       shift
       ;;
     --no-deps) deps=false ;;
     --no-app) app=false ;;
     --no-keybinds) keybinds=false ;;
+    --no-extras) extras=false ;;
     --yes) yes=true ;;
     --dry-run) dry_run=true ;;
     --help | -h)
@@ -337,6 +342,63 @@ PYTHON
 fi
 $dry_run || have proofread || die "the command 'proofread' isn't there."
 
+# ---------------------------------------------------------------- language
+
+# What config.json says already: a preset, or "custom" for an own instruction.
+saved_preset() {
+  [ -r "$config_dir/proofread/config.json" ] && have python3 || return 0
+  python3 - "$config_dir/proofread/config.json" <<'PYTHON'
+import json, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as file:
+        config = json.load(file)
+    own = config.get("system_prompt") or config.get("system_prompt_file")
+    print(config.get("prompt_preset") or ("custom" if own else ""))
+except (OSError, ValueError, AttributeError):
+    pass  # write_config says what is wrong
+PYTHON
+}
+
+# Sets $preset, or leaves it empty to keep what the config says.
+choose_preset() {
+  local saved suggested number answer
+  [ -z "$preset" ] || return 0
+  saved=$(saved_preset)
+  case ${LANG:-} in
+    en*) suggested=en ;;
+    *) suggested=de-en ;;
+  esac
+  if $dry_run; then
+    say "would ask for the language of your texts (default: ${saved:-$suggested})"
+  elif ! $yes && [ -t 0 ]; then
+    step "Language of your texts"
+    say "1) German with English technical terms (de-en)"
+    say "2) only German (de)"
+    say "3) only English (en)"
+    case ${saved:-$suggested} in
+      de-en) number=1 ;;
+      de) number=2 ;;
+      en) number=3 ;;
+      *)
+        say "4) keep your own instruction"
+        number=4
+        ;;
+    esac
+    read -r -p "Which one? [$number] " answer
+    case ${answer:-$number} in
+      1) preset=de-en ;;
+      2) preset=de ;;
+      3) preset=en ;;
+      4) [ "$number" = 4 ] || die "please answer 1, 2 or 3." ;;
+      *) die "please answer with one of the numbers." ;;
+    esac
+  fi
+  # Without an answer, a choice from before stays.
+  if [ -z "$preset" ] && [ -z "$saved" ]; then preset=$suggested; fi
+}
+choose_preset
+
 # ---------------------------------------------------------------- model server
 
 if [ -z "$backend" ]; then
@@ -363,22 +425,29 @@ if [ -z "$backend" ]; then
   fi
 fi
 
-# Puts one server at the front of config.json and keeps everything else in it.
+# Puts one server at the front of config.json, if there is one on stdin, and the chosen
+# language into it. Keeps everything else.
 write_config() { # endpoint as JSON on stdin
   local path=$config_dir/proofread/config.json endpoint
   endpoint=$(cat)
   if [ -L "$path" ]; then
-    warn "$path is a link, so another program manages it. Add this to its endpoints:"
-    say "$endpoint"
+    if [ -n "$endpoint" ]; then
+      warn "$path is a link, so another program manages it. Add this to its endpoints:"
+      say "$endpoint"
+    fi
+    if [ -n "$preset" ]; then say "For the language of your texts, set there: \"prompt_preset\": \"$preset\""; fi
     return
   fi
   if $dry_run; then
-    say "would put this server at the front of $path:"
-    say "$endpoint"
+    if [ -n "$endpoint" ]; then
+      say "would put this server at the front of $path:"
+      say "$endpoint"
+    fi
+    if [ -n "$preset" ]; then say "would set \"prompt_preset\": \"$preset\" in $path"; fi
     return
   fi
   mkdir -p "$config_dir/proofread"
-  ENDPOINT=$endpoint python3 - "$path" <<'PYTHON'
+  ENDPOINT=$endpoint PRESET=$preset python3 - "$path" <<'PYTHON'
 import json, os, pathlib, sys
 
 # Both files can hold API keys.
@@ -401,14 +470,18 @@ def write_private(file, text, mode):
     draft.replace(file)
 
 
-endpoint = json.loads(os.environ["ENDPOINT"])
+endpoint = json.loads(os.environ["ENDPOINT"] or "null")
+preset = os.environ["PRESET"]
 old = path.read_text(encoding="utf-8") if path.exists() else ""
 try:
     config = json.loads(old or "{}")
-    others = [e for e in config.get("endpoints") or [] if e.get("name") != endpoint["name"]]
+    others = [e for e in config.get("endpoints") or [] if not endpoint or e.get("name") != endpoint["name"]]
 except (ValueError, AttributeError) as error:
     sys.exit(f"Error: {path} can't be read, so it stays as it is: {error}")
-config["endpoints"] = [endpoint, *others]
+if endpoint:
+    config["endpoints"] = [endpoint, *others]
+if preset:
+    config["prompt_preset"] = preset
 new = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
 if new == old:
     for file in (path, backup):
@@ -641,7 +714,10 @@ JSON
 case $backend in
   llama) setup_llama ;;
   ollama) setup_ollama ;;
-  none) say "No model server. docs/config.md shows how to enter yours." ;;
+  none)
+    say "No model server. docs/config.md shows how to enter yours."
+    if [ -n "$preset" ]; then write_config </dev/null; fi
+    ;;
 esac
 
 # ---------------------------------------------------------------- keybinds
@@ -661,8 +737,79 @@ if $keybinds; then
   run proofread "${arguments[@]}" || warn "the keybinds aren't set up. See docs/desktops.md."
 fi
 
+# ---------------------------------------------------------------- extras
+
+live_test() {
+  local text='das ist ein tset' answer
+  if [ "${preset:-$(saved_preset)}" = en ]; then text='this is a tset'; fi
+  if $dry_run; then
+    say "would run: echo '$text' | proofread"
+  elif answer=$(printf '%s\n' "$text" | proofread); then
+    say "  $text"
+    say "  -> $answer"
+  else
+    warn "that didn't work, see above. 'proofread --check-health' tells more."
+  fi
+}
+
+# Neovim looks into this directory by itself, so the user's own config stays as it is.
+setup_neovim() {
+  local site=${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site
+  if [ -L "$site/lua/proofread.lua" ]; then
+    say "Another program manages $site/lua/proofread.lua already."
+    return
+  fi
+  write_file "$site/lua/proofread.lua" 644 <"$root/editors/nvim/proofread.lua"
+  # Only the first time: the user may have changed the keys in there.
+  if [ ! -e "$site/plugin/proofread.lua" ]; then
+    write_file "$site/plugin/proofread.lua" 644 <<'LUA'
+-- Written by proofread's install-linux.sh, which leaves your changes alone.
+require("proofread").setup()
+LUA
+  fi
+  say "In Neovim: <leader>p, or :Proofread, :ProofreadQuick and :ProofreadInline."
+}
+
+setup_zsh() {
+  local widget=${XDG_DATA_HOME:-$HOME/.local/share}/proofread/proofread.zsh rc=${ZDOTDIR:-$HOME}/.zshrc line
+  line="source \"$widget\""
+  write_file "$widget" 644 <"$root/shell/proofread.zsh"
+  if grep -Eqs '^[^#]*proofread\.zsh' "$rc"; then
+    say "$rc loads it already."
+  elif [ -e "$rc" ] && [ ! -w "$rc" ]; then
+    warn "$rc can't be changed. Add this line to your zsh config:"
+    say "$line"
+    return
+  elif $dry_run; then
+    say "would add to $rc: $line"
+  else
+    if [ -s "$rc" ] && [ ! -e "$rc.before-proofread" ]; then cp -pL "$rc" "$rc.before-proofread"; fi
+    # Appending keeps a link into a dotfiles repository.
+    printf '\n# proofread: Ctrl+X p corrects the command line\n%s\n' "$line" >>"$rc"
+    say "added to $rc: $line"
+  fi
+  say "In a new zsh: Ctrl+X, then p."
+}
+
+if $extras; then
+  # Without a server, or with one that is switched off, a test can only fail.
+  if [ "$backend" != none ] && { [ "$backend" != llama ] || [ ! -e "$state_dir/off" ]; }; then
+    step "Test"
+    if confirm "Correct a sentence now, to see that it works?"; then live_test; fi
+  fi
+  if have nvim && [ -f "$root/editors/nvim/proofread.lua" ]; then
+    step "Neovim"
+    if confirm "Set up the Neovim plugin?"; then setup_neovim; fi
+  fi
+  if have zsh && [ -f "$root/shell/proofread.zsh" ] &&
+    [[ ${SHELL:-} == */zsh || -e ${ZDOTDIR:-$HOME}/.zshrc ]]; then
+    step "zsh"
+    if confirm "Set up Ctrl+X p for the zsh command line, with a line in your .zshrc?"; then setup_zsh; fi
+  fi
+fi
+
 step "Done"
 if [[ ":$users_path:" != *":$bin_dir:"* ]]; then
   warn "$bin_dir isn't in your PATH. Add it in your shell's config, then log in again."
 fi
-say "Try it: echo 'das ist ein test' | proofread"
+say "Try it: echo 'das ist ein tset' | proofread"

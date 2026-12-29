@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -88,6 +89,7 @@ class ConfigTests(unittest.TestCase):
             ({"endpoints": [{"base_url": "http://x/v1", "timeout_s": "bald"}]}, "falschen Wert"),
             ({"max_input_chars": "viele"}, "falschen Wert"),
             ({"desktop": "plasma"}, "auto, niri, hyprland, sway, kde, gnome, x11"),
+            ({"ui_language": "fr"}, "„ui_language“ kennt „fr“ nicht. Möglich sind: auto, de, en"),
             ({"paste_mode": "wtype"}, "auto, type, clipboard-safe"),
             ({"prompt_preset": "fr"}, "de-en, de, en, custom"),
             ({"prompt_preset": "custom"}, "braucht einen Text"),
@@ -99,6 +101,14 @@ class ConfigTests(unittest.TestCase):
                     load_config()
                 else:
                     self.assertRaisesRegex(ConfigError, message, load_config)
+
+    def test_language_of_the_popup(self) -> None:
+        self.assertEqual(load_config().ui_language, "auto")
+        for data, expected in (({}, "auto"), ({"ui_language": None}, "auto"), ({"ui_language": "en"}, "en")):
+            self.write(data)
+            self.assertEqual(load_config().ui_language, expected)
+        again = json.loads(json.dumps(asdict(parse_config({"ui_language": "de"}))))
+        self.assertEqual(parse_config(again).ui_language, "de")
 
     def test_a_password_in_the_address_is_refused_without_repeating_it(self) -> None:
         with self.assertRaises(ConfigError) as caught:

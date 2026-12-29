@@ -11,7 +11,8 @@ leaves it.
 
 It fixes capitalization, punctuation, typos and missing umlauts, and leaves your wording
 alone. It is made for German with English technical terms, and has presets for plain German
-and plain English. The popup itself is in German.
+and plain English. The popup speaks German or English, like your system or as you
+[choose](docs/config.md#language-of-the-popup).
 
 **Works on** Linux with Hyprland, KDE Plasma, GNOME, Niri, Sway or X11.
 **[Install](#install)** · [Shortcuts](#shortcuts) · [Hardware](#hardware) · [Privacy](#privacy-and-safety) · [Documentation](#documentation)
@@ -20,6 +21,8 @@ and plain English. The popup itself is in German.
 
 - **Any app.** `Super+P` takes the highlighted text, `Super+Shift+P` the whole text field.
   Afterwards your clipboard holds what it held before.
+- **In a hurry?** `Super+Alt+P` corrects the highlighted text without asking. The popup only
+  opens if there is something to decide.
 - **You decide.** Every change can be switched on and off, with the mouse or the keyboard.
 - **It doesn't rewrite you.** A check that doesn't depend on the model compares both texts
   word by word. Changes in wording, numbers, links, paths and code start switched off.
@@ -82,10 +85,19 @@ and plain English. The popup itself is in German.
 | --- | --- |
 | `Enter` / `Esc` | use the text / leave everything as it is |
 | `j` `k` or arrows | choose a change |
+| `Tab` / `Shift+Tab` | next / previous change that is still off |
 | `Space` | switch it on or off |
+| `e` | type your own wording for it, then `Enter`, or `Esc` to drop it |
+| `i` | ignore the word: leave it as it is, and add it to your [dictionary](docs/config.md#your-own-words) |
 | `a` / `Shift+A` | all safe changes on / the changes in wording too |
 | `u` | undo |
 | `v` | result, comparison or plain text |
+| `1` `2` `3` | check again as German with English terms, only German, or only English |
+| `r` | check again |
+
+You don't have to wait for the model: press `Enter` while it still works, and the text is
+used as soon as it is there. Pressing `Enter` again before that takes it back. If a change is
+off or there is a warning, the popup stays open for you to look at it.
 
 ## Hardware
 
@@ -155,12 +167,12 @@ cd proofread
 ./scripts/install-linux.sh
 ```
 
-It asks which model server you want: llama.cpp as a service of your user, or the Ollama
-that you have. It also asks before it uses `sudo` and before it sets up your shortcuts, and
-you can run it again at any time. You need GTK 4.12, so at least Debian 13 or Ubuntu 24.04.
-More, also about removing it, in [docs/install-linux.md](docs/install-linux.md). The
-installer is tested in containers and VMs, not yet on real Arch, Fedora, Debian or Ubuntu
-machines; please report what goes wrong.
+It asks for the language of your texts and which model server you want: llama.cpp as a
+service of your user, or the Ollama that you have. It also asks before it uses `sudo` and
+before it sets up your shortcuts, Neovim or zsh, and you can run it again at any time. You
+need GTK 4.12, so at least Debian 13 or Ubuntu 24.04. More, also about removing it, in
+[docs/install-linux.md](docs/install-linux.md). The installer is tested in containers and
+VMs, not yet on real Arch, Fedora, Debian or Ubuntu machines; please report what goes wrong.
 
 ### With a server you already have
 
@@ -189,7 +201,13 @@ proofread --check-health            # is the server there?
 `proofread setup-keybinds` finds out which desktop you use and shows what to add.
 With `--apply` it adds that for you and keeps a copy of your old settings.
 
-| Desktop | `Super+P` and `Super+Shift+P` | Text gets replaced |
+| | |
+| --- | --- |
+| `Super+P` | review the highlighted text |
+| `Super+Shift+P` | review the whole text field |
+| `Super+Alt+P` | correct the highlighted text at once |
+
+| Desktop | How to set them up | Text gets replaced |
 | --- | --- | --- |
 | **Hyprland** | `proofread setup-keybinds --apply` | yes |
 | **Niri** (25.11 or newer) | `proofread setup-keybinds --apply` | yes |
@@ -213,14 +231,30 @@ If you prefer the clipboard-safe mode everywhere, put `"paste_mode": "clipboard-
 
 ## Neovim and zsh
 
-- **Neovim** (0.11 or newer): `<leader>p` opens the popup for the selection or paragraph,
-  `<leader>P` applies the safe corrections right away.
-- **zsh:** `Ctrl+X`, then `p`, corrects the command line.
+- **Neovim** (0.11 or newer), for the selection, a range of lines, or else the paragraph:
 
-On NixOS, the two options above switch them on. Elsewhere, copy
+  | Command | Key | |
+  | --- | --- | --- |
+  | `:Proofread` | `<leader>p` | review the changes in the popup |
+  | `:ProofreadQuick` | `<leader>P` | apply the safe corrections right away |
+  | `:ProofreadInline` | none | review them in the buffer: `Tab` next, `x` on or off, `Enter` apply, `q` cancel |
+
+- **zsh:** `Ctrl+X`, then `p`, corrects the command line. If the cursor is in a quoted string,
+  as in `git commit -m "..."`, it takes only the text in the quotes and escapes what the
+  correction adds. With a selection, it takes only that.
+
+On NixOS, the two options above switch them on. Elsewhere, the installer offers to set them
+up, or you copy
 [`editors/nvim/proofread.lua`](editors/nvim/proofread.lua) and
 [`shell/proofread.zsh`](shell/proofread.zsh) as
 [docs/install-linux.md](docs/install-linux.md#neovim-and-zsh) shows.
+
+## Faster popup
+
+`proofread-daemon` is optional. It keeps the app loaded in the background, so that the
+shortcuts open the popup sooner. Everything works without it too. On NixOS, set
+`programs.proofread.daemon.enable = true`. Elsewhere, see
+[docs/install-linux.md](docs/install-linux.md#the-daemon).
 
 ## Windows (experimental)
 
@@ -267,7 +301,7 @@ What it can't protect you from:
 | [docs/nixos.md](docs/nixos.md) | both modules, their options, your own llama.cpp |
 | [docs/install-linux.md](docs/install-linux.md) | what the installer does, the service, updates, removal |
 | [docs/desktops.md](docs/desktops.md) | what works on which desktop, shortcuts, what to do if it doesn't work |
-| [docs/config.md](docs/config.md) | `config.json`, servers, environment variables, exit codes |
+| [docs/config.md](docs/config.md) | `config.json`, your own words, servers, environment variables, exit codes |
 | [docs/hardware.md](docs/hardware.md) | memory, backends, speed |
 
 ## Development

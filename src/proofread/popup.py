@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import difflib
+import re
+from typing import Callable
 
 from .client import Progress
+from .config import ProofreadConfig
+from .dictionary import add_to_personal_dictionary
 from .diff_guard import Hunk, ProofreadPlan, apply_hunks
-from .messages import hunk_explanation, hunk_label
-from .review import Loader, LoadTask
+from .i18n import set_language, t
+from .messages import hunk_category, hunk_explanation, hunk_label
+from .prompts import PRESETS
+from .review import Loader, LoadTask, check_loader
 
 APP_ID = "org.proofread.popup"  # window rules and find_popup() match it
 
@@ -23,24 +30,35 @@ class PopupResult:
     kept_focus: bool = False
 
 
+# The guard switches these off, because they may change what the text says.
+_UNSAFE_KINDS = ("rewrite", "grammar")
+# (selected index, (enabled, new_text) of every hunk)
+_Snapshot = tuple[int, list[tuple[bool, str]]]
+
+
 @dataclass
 class PopupState:
-    """Headless state machine for Vim navigation, hunk toggling and undo."""
+    """Headless state machine for Vim navigation, hunk toggling, inline edits and undo."""
 
     plan: ProofreadPlan
     selected_index: int = 0
     meta_label: str = ""
-    undo_stack: list[tuple[int, list[bool]]] = field(default_factory=list)
+    undo_stack: list[_Snapshot] = field(default_factory=list)
 
     @property
     def hunks(self) -> list[Hunk]:
         return self.plan.hunks
 
-    def _snapshot(self) -> tuple[int, list[bool]]:
-        return self.selected_index, [h.enabled for h in self.hunks]
+    def _snapshot(self) -> _Snapshot:
+        return self.selected_index, [(h.enabled, h.new_text) for h in self.hunks]
 
     def _push_undo(self) -> None:
         self.undo_stack.append(self._snapshot())
+
+    def _with_partners(self, hunks: list[Hunk]) -> list[Hunk]:
+        """Also the other half of each moved word: alone, it would double or lose the word."""
+        groups = {h.group for h in hunks} - {None}
+        return [h for h in self.hunks if h in hunks or h.group in groups]
 
     def select_next(self) -> int:
         if self.hunks:
@@ -66,25 +84,67 @@ class PopupState:
             self.selected_index = max(0, min(len(self.hunks) - 1, idx))
         return self.selected_index
 
+    def select_first_held_back(self) -> int:
+        """Start on the first change that is off, because that one needs a decision."""
+        self.selected_index = next((i for i, h in enumerate(self.hunks) if not h.enabled), 0)
+        return self.selected_index
+
+    def select_held_back(self, step: int) -> int:
+        """Go to the next (step 1) or previous (step -1) change that is off, and wrap around."""
+        count = len(self.hunks)
+        for distance in range(1, count):
+            index = (self.selected_index + step * distance) % count
+            if not self.hunks[index].enabled:
+                self.selected_index = index
+                break
+        return self.selected_index
+
     def toggle_index(self, idx: int) -> bool:
         if not self.hunks or not (0 <= idx < len(self.hunks)):
             return False
         self._push_undo()
-        h = self.hunks[idx]
-        h.enabled = not h.enabled
-        return h.enabled
+        enabled = not self.hunks[idx].enabled
+        for h in self._with_partners([self.hunks[idx]]):
+            h.enabled = enabled
+        return enabled
 
     def toggle_current(self) -> bool:
         return self.toggle_index(self.selected_index)
 
+    def edit_hunk(self, index: int, new_text: str) -> bool:
+        """Use the user's own wording for one change, and switch it on."""
+        if not (0 <= index < len(self.hunks)):
+            return False
+        h = self.hunks[index]
+        if h.enabled and h.new_text == new_text:
+            return False
+        self._push_undo()
+        h.new_text = new_text
+        for partner in self._with_partners([h]):
+            partner.enabled = True
+        return True
+
+    def ignore_word(self, index: int) -> bool:
+        """Switch off this change and all others of the same word, whatever its case."""
+        if not (0 <= index < len(self.hunks)):
+            return False
+        word = self.hunks[index].orig_text.casefold()
+        same = self._with_partners([h for h in self.hunks if h.orig_text.casefold() == word])
+        if not any(h.enabled for h in same):
+            return False
+        self._push_undo()
+        for h in same:
+            h.enabled = False
+        return True
+
     def enable_all_safe(self) -> bool:
-        """Enable all safe (non-rewrite, non-protected) hunks."""
+        """Enable every hunk that the guard doesn't hold back because of what it is."""
         if not self.hunks:
             return False
         before = self._snapshot()
         changed = False
         for h in self.hunks:
-            if h.kind != "rewrite" and h.reason != "protected" and not h.enabled:
+            if h.kind not in _UNSAFE_KINDS and h.reason != "protected" and not h.enabled:
                 h.enabled = True
                 changed = True
         if changed:
@@ -94,8 +154,9 @@ class PopupState:
 
     @property
     def held_back(self) -> list[Hunk]:
-        """Rewrites that are still off. Protected spans (URLs, paths, code) don't count."""
-        return [h for h in self.hunks if h.kind == "rewrite" and h.reason != "protected" and not h.enabled]
+        """Rewrites and grammar that are still off. Protected spans (URLs, paths, code) don't count."""
+        protected = self._with_partners([h for h in self.hunks if h.reason == "protected"])
+        return [h for h in self.hunks if h.kind in _UNSAFE_KINDS and not h.enabled and h not in protected]
 
     def enable_rewrites(self) -> bool:
         """Turn on every held-back rewrite, and nothing the user turned off on purpose."""
@@ -108,12 +169,12 @@ class PopupState:
         return True
 
     def undo(self) -> bool:
-        """Take back the last change of the selection."""
+        """Take back the last toggle, edit or ignored word."""
         if not self.undo_stack:
             return False
-        self.selected_index, flags = self.undo_stack.pop()
-        for h, flag in zip(self.hunks, flags):
-            h.enabled = flag
+        self.selected_index, before = self.undo_stack.pop()
+        for h, (enabled, new_text) in zip(self.hunks, before):
+            h.enabled, h.new_text = enabled, new_text
         return True
 
     def current_text(self) -> str:
@@ -127,16 +188,33 @@ class PopupState:
         return enabled, total, blocked
 
 
+def can_apply_unseen(plan: ProofreadPlan) -> bool:
+    """Whether an Enter pressed before the result was there may accept it.
+
+    Not if anything is held back, or if there is a warning that the user has to read.
+    """
+    return not plan.suspicious and not plan.warning and all(h.enabled for h in plan.hunks)
+
+
+def add_to_dictionary(text: str) -> bool:
+    """Add a word to the personal dictionary, if it is new. False: there is no word in it."""
+    word = " ".join(text.split())
+    if not any(char.isalnum() for char in word):
+        return False
+    add_to_personal_dictionary(word)
+    return True
+
+
 def _visible_token(text: str) -> str:
     """Render whitespace/newlines visibly so hunk labels are always readable."""
     if text == "\n":
-        return "↵ Zeilenumbruch"
+        return t("hunk.newline")
     if text == "\n\n":
-        return "↵↵ Leerzeile"
+        return t("hunk.blank_line")
     if text and text.strip() == "":
         if "\n" in text:
             return text.replace("\n", "↵").replace(" ", "␣").replace("\t", "⇥")
-        return "␣" * len(text) + " Leerzeichen"
+        return t("hunk.spaces", marks="␣" * len(text))
     return text.replace("\n", "↵").replace("\t", "⇥")
 
 
@@ -147,7 +225,7 @@ def hunk_parts(h: Hunk) -> tuple[str, str]:
         tail_word = anchor[-1] if anchor else "…"
         return tail_word, f"{tail_word}{_visible_token(h.new_text)}"
     if not h.new_text:
-        return _visible_token(h.orig_text), "(entfernt)"
+        return _visible_token(h.orig_text), t("hunk.removed")
     if h.orig_text.isspace() and h.new_text == "-":
         left = h.context_before.split()[-1] if h.context_before.split() else ""
         right = h.context_after.split()[0] if h.context_after.split() else ""
@@ -163,40 +241,41 @@ def format_hunk_label(h: Hunk) -> str:
 
 def format_hunk_detail(h: Hunk) -> str:
     """Plain-language explanation of one change: whether it is used, and why."""
-    state = "Wird übernommen." if h.enabled else "Wird nicht übernommen."
+    state = t("hunk.used" if h.enabled else "hunk.unused")
     return f"{state} {hunk_label(h)}: {hunk_explanation(h)}"
 
 
 def format_count(enabled: int, total: int) -> str:
     if total == 1:
-        return "1 Änderung ausgewählt" if enabled else "1 Änderung, nicht ausgewählt"
+        return t("count.one_on" if enabled else "count.one_off")
     if enabled == total:
-        return f"Alle {total} Änderungen ausgewählt"
-    return f"{enabled} von {total} Änderungen ausgewählt"
+        return t("count.all", total=total)
+    return t("count.some", enabled=enabled, total=total)
 
 
 def format_held_back(hunks: list[Hunk]) -> tuple[str, str]:
     """(what is still off, button to turn it on), with the words of the badges in the list."""
-    counts = Counter(hunk_label(h) for h in hunks)
-    if list(counts) != ["Umformulierung"]:
-        listed = ", ".join(f"{count}× {label}" for label, count in counts.items())
-        return f"Noch aus: {listed}", "Alle einschalten"
+    # The two ends of a moved word are one change.
+    hunks = [h for i, h in enumerate(hunks) if h.group is None or h.group not in {o.group for o in hunks[:i]}]
+    if any(hunk_category(h) != "kind.rewrite" for h in hunks):
+        kinds = ", ".join(f"{count}× {label}" for label, count in Counter(map(hunk_label, hunks)).items())
+        return t("held_back.mixed", kinds=kinds), t("held_back.mixed.button")
     if len(hunks) == 1:
-        return "1 Umformulierung ist noch aus", "Umformulierung einschalten"
-    return f"{len(hunks)} Umformulierungen sind noch aus", "Umformulierungen einschalten"
+        return t("held_back.one"), t("held_back.one.button")
+    return t("held_back.many", count=len(hunks)), t("held_back.many.button")
 
 
 def format_apply(enabled: int, *, copies: bool) -> str:
     if not enabled:
-        return "Nichts ändern"
+        return t("apply.none")
     if copies:
-        return "Korrigierten Text kopieren"
-    return "1 Änderung übernehmen" if enabled == 1 else f"{enabled} Änderungen übernehmen"
+        return t("apply.copy")
+    return t("apply.one") if enabled == 1 else t("apply.many", count=enabled)
 
 
 def format_progress(progress: Progress, elapsed: float) -> tuple[str, float | None]:
     """Status line and bar position (None: not known yet) while the model works."""
-    label = "Das Sprachmodell startet …" if progress.phase == "starting" else "Dein Text wird geprüft …"
+    label = t("loading.starting" if progress.phase == "starting" else "loading.checking")
     if elapsed >= 2:
         label += f" {elapsed:.0f} s"
     # Reading is the shorter part; writing repeats about as much text as was sent.
@@ -228,7 +307,49 @@ def selected_preview_offset(original: str, hunks: list[Hunk], selected_index: in
 
 
 PREVIEW_MODES = ("output", "diff", "plain")
-PREVIEW_MODE_LABELS = {"output": "Ergebnis", "diff": "Vergleich", "plain": "Nur Text"}
+
+_WORD = re.compile(r"\S+")
+# Words the model may have dropped so far and that still count as the same place.
+_STREAM_LOOKAHEAD = 8
+
+
+def build_stream_segments(original: str, written: str) -> list[tuple[str, str]]:
+    """Build (text, style_tag) segments while the model is still writing.
+
+    What it has written so far, with new words as 'ins', and then as 'pending' the part of
+    the original that it hasn't reached. This is only a preview: nothing here was checked
+    by the diff guard yet.
+    """
+    old = list(_WORD.finditer(original))
+    new = list(_WORD.finditer(written))
+    if not new:
+        return [(original, "pending")]
+    matcher = difflib.SequenceMatcher(
+        None, [m[0] for m in old[: len(new) + _STREAM_LOOKAHEAD]], [m[0] for m in new], autojunk=False
+    )
+    changed: set[int] = set()
+    old_end = new_end = 0
+    for tag, _i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            old_end, new_end = i2, j2
+        else:
+            changed.update(range(j1, j2))
+    unfinished = not written[-1].isspace()
+    if unfinished:
+        changed.discard(len(new) - 1)  # would light up while half of the word is missing
+
+    segments: list[tuple[str, str]] = []
+    cursor = 0
+    for index in sorted(changed):
+        start, end = new[index].span()
+        segments += [(written[cursor:start], "plain"), (written[start:end], "ins")]
+        cursor = end
+    segments.append((written[cursor:], "plain"))
+    # Every new word after the last known one stands for one word of the original.
+    reached = min(len(old), old_end + len(new) - new_end)
+    rest = original[old[reached - 1].end() if reached else 0 :]
+    segments.append((rest if unfinished else rest.lstrip(), "pending"))
+    return [segment for segment in segments if segment[0]]
 
 
 def build_preview_segments(
@@ -308,18 +429,42 @@ def preload_gtk() -> None:
         pass  # run_gtk_popup reports the real error
 
 
-def run_gtk_popup(original: str, load: Loader, *, notice: str = "", copies: bool = False) -> PopupResult:
+def preset_loaders(text: str, cfg: ProofreadConfig) -> Callable[[str], Loader]:
+    """For `make_loader`: check the same text again with another preset."""
+
+    def make_loader(preset: str) -> Loader:
+        return check_loader(text, replace(cfg, prompt_preset=preset, system_prompt=PRESETS[preset]))
+
+    return make_loader
+
+
+def run_gtk_popup(
+    original: str,
+    load: Loader,
+    *,
+    notice: str = "",
+    copies: bool = False,
+    task: LoadTask | None = None,
+    make_loader: Callable[[str], Loader] | None = None,
+    current_preset: str | None = None,
+    ui_language: str = "auto",
+) -> PopupResult:
     """Open the popup at once, load in the background, and return what the user accepted.
 
-    The result has no text if the user cancelled, if there was nothing to change, or after
-    an error that the popup already showed. Raises if the window can't be opened at all.
+    `task` is `load` if it is running already. With `make_loader`, the user can switch to
+    another preset. The result has no text if the user cancelled, if there was nothing to
+    change, or after an error that the popup already showed. Raises if the window can't be
+    opened at all.
     """
-    task = LoadTask(load).start()
+    task = task or LoadTask(load).start()
     try:
+        set_language(ui_language)
         try:
             from .popup_gtk import run
         except (ImportError, ValueError) as exc:  # ValueError: the GTK 4 typelib is missing
             raise RuntimeError(f"GTK 4 oder PyGObject fehlt: {exc}") from exc
-        return run(original, load, task, notice=notice, copies=copies)
+        return run(
+            original, load, task, notice=notice, copies=copies, make_loader=make_loader, current_preset=current_preset
+        )
     finally:
         task.cancel()

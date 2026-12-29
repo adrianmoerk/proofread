@@ -5,26 +5,54 @@ from __future__ import annotations
 from dataclasses import dataclass
 import difflib
 import re
-from typing import Iterable, Sequence
+from typing import Callable, Hashable, Iterable, Iterator, Sequence
+import unicodedata
+
+from . import dictionary
+from .dictionary import is_known_word
 
 # Characters treated as punctuation/typographic marks.
 PUNCT_CHARS = set(".,?!:;„“”\"'‚‘’()[]{}–—-…/\\")
 
-# Protected spans: URLs, emails, inline/fenced code, Unix paths, CLI flags,
-# technical identifiers (snake_case, camelCase, dotted/hex/version tokens).
-_PROTECTED_PATTERNS = (
-    re.compile(r"```[\s\S]*?```"),
-    re.compile(r"`[^`\n]+`"),
-    re.compile(r"https?://[^\s<>()]+"),
-    re.compile(r"\bwww\.[^\s<>()]+"),
-    re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"),
-    re.compile(r"(?<![\w.])(?:~/|/|\./|\.\./)[\w./~-]+"),
-    re.compile(r"(?<!\w)--?[A-Za-z][A-Za-z0-9_-]*"),
-    re.compile(r"\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b"),
-    re.compile(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b"),
-    re.compile(r"\b0x[0-9a-fA-F]+\b"),
-    re.compile(r"\bv?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.-]+)?\b"),
+# "gut.ich" is a missing space after a sentence, "foo.bar" is a name.
+_NOT_AFTER_DOT = (
+    "ich|du|er|sie|es|wir|ihr|man|der|die|das|den|dem|ein|eine|und|oder|aber|also|dann|danach|wenn|weil|"
+    "dass|ob|wie|was|wer|wo|wann|warum|kannst|kann|bitte|danke|hallo|ja|nein|nicht|noch|mal|jetzt|heute|"
+    "morgen|leider|vielleicht|the|we|you|they|he|she|this|that|there|and|but|or|so|then|if|when|what|"
+    "how|why|please|thanks|can|could|now|not|no|yes|my|your|our"
 )
+_FILE_EXTENSIONS = (
+    "md|txt|rst|log|json5?|jsonl|toml|ya?ml|ini|cfg|conf|env|lock|xml|csv|tsv|sql|db|sqlite|"
+    "py|pyi|ipynb|jsx?|tsx?|mjs|cjs|html?|s?css|vue|svelte|rs|go|java|kt|swift|rb|php|lua|nix|cpp|hpp|cs|"
+    "sh|bash|zsh|fish|ps1|bat|exe|msi|dll|so|deb|rpm|apk|iso|img|zip|tar|t?gz|xz|7z|jar|"
+    "pdf|docx?|xlsx?|pptx?|odt|ods|epub|png|jpe?g|gif|webp|svg|ico|mp[34]|mkv|wav|flac|ogg|webm|gguf|service"
+)
+
+# Protected spans: URLs, emails, inline/fenced code, Unix paths, CLI flags, signed numbers,
+# file names, technical identifiers (snake_case, camelCase, dotted/hex/version tokens).
+_PROTECTED_PATTERNS = (
+    ("protected", re.compile(r"```[\s\S]*?```")),
+    ("protected", re.compile(r"`[^`\n]+`")),
+    ("url", re.compile(r"https?://[^\s<>()]+")),
+    ("url", re.compile(r"\bwww\.[^\s<>()]+")),
+    ("protected", re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")),
+    ("protected", re.compile(r"(?<![\w.])(?:~/|/|\./|\.\./)[\w./~-]+")),
+    ("protected", re.compile(r"(?<!\w)--?[A-Za-z][A-Za-z0-9_-]*")),
+    ("protected", re.compile(r"\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b")),
+    ("camel", re.compile(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b")),
+    ("protected", re.compile(r"\b0x[0-9a-fA-F]+\b")),
+    ("protected", re.compile(r"\bv?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.-]+)?\b")),
+    # "-5", but not the full stop or comma after it.
+    ("protected", re.compile(r"(?<!\w)[-+−–]\d+(?:[.,]\d+)*")),
+    ("protected", re.compile(rf"(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:{_FILE_EXTENSIONS})\b", re.IGNORECASE)),
+    ("protected", re.compile(r"(?<![\w.-])\w{2,}\.[ch]\b")),
+    # Two letters or more on both sides, so "z.b." can still become "z. B.".
+    ("protected", re.compile(rf"(?<![\w.])[A-Za-z_]\w+(?:\.(?!(?:{_NOT_AFTER_DOT})\b)[a-z_]\w+)+\b")),
+)
+# Full stops and quotes after a URL belong to the sentence.
+_AFTER_URL = ".,;:!?\"'“”‘’"
+# Names that start with a small letter on purpose.
+_LOWERCASE_BRAND = re.compile(r"[a-z][A-Z]|macOS")
 
 # "dont" -> "don't". An apostrophe before "s" only counts after these words, because
 # elsewhere it may be wrong ("Omas" -> "Oma's") and is left to the user.
@@ -53,7 +81,76 @@ _PROTECTED_SHORT_WORDS = frozenset({
     "yet",
 })
 
-_TOKEN_RE = re.compile(r"\r?\n|[ \t]+|[^\W_]+|_|[^\s\w]", re.UNICODE)
+# Edits between these stay off: they change the grammar, and small models often get it wrong.
+_INFLECTIONS = tuple(
+    frozenset(group.split())
+    for group in (
+        "der die das den dem des",
+        "ein eine einen einem einer eines",
+        "kein keine keinen keinem keiner keines",
+        "in im ins",
+        "an am ans",
+        "zu zum zur",
+        "von vom",
+        "bei beim",
+    )
+)
+
+# One word that is always written as two. "sodass" is fine too, but so is the correction.
+_WORD_SPLITS = frozenset({
+    "gar nicht", "gar nichts", "gar kein", "gar keine", "gar keinen", "gar keinem", "gar keiner",
+    "gar keines", "gar nie", "so dass", "zum beispiel", "vor allem", "wie viel", "wie viele", "auf einmal",
+    "immer noch", "noch nicht", "darüber hinaus", "ein bisschen", "ein paar", "vielen dank",
+    "guten morgen", "guten tag", "guten abend",
+    "a lot", "a bit", "at least", "in fact", "as well", "of course", "in case", "each other", "no one",
+    "thank you", "all right", "even though",
+})  # fmt: skip
+
+# These are correct twice in a row ("Leute, die die Tür ...", "that that") or repeated for emphasis.
+_FINE_TWICE = frozenset({
+    "der", "die", "das", "den", "dem", "sie", "ihr", "that", "had", "sehr", "ganz", "viel", "so", "very",
+    "really", "bla", "ha", "no", "nein", "ja", "yes",
+})  # fmt: skip
+
+_NEGATIONS = frozenset({
+    "nicht", "nichts", "nie", "niemals", "niemand", "niemanden", "niemandem", "nirgends", "nirgendwo",
+    "ohne", "weder", "nein", "no", "not", "never", "nothing", "nobody", "none", "neither", "nor", "nowhere",
+    "without", "cannot", "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "hasnt", "havent",
+    "hadnt", "cant", "couldnt", "shouldnt", "wouldnt", "wont", "mustnt", "neednt", "aint",
+})  # fmt: skip
+# Real words one typo away from a negation. "nciht" -> "nicht" is a fix, "Licht" -> "nicht" is not.
+_NOT_A_MISSPELT_NEGATION = frozenset({
+    "licht", "sicht", "dicht", "nichte", "note", "knot", "ever", "either", "jemand", "jemanden", "jemandem",
+    "jemals", "irgendwo", "irgends", "wieder", "klein", "kleine", "kleinen", "kleinem", "kleiner", "kleines",
+})  # fmt: skip
+_NEGATING_PREFIXES = ("un", "in", "im", "il", "ir", "dis", "non", "nicht", "miss")
+
+# Pairs of real words that are typed wrong all the time. All other swaps of one real word
+# for another ("adapt" -> "adopt") are left to the user.
+_COMMON_SWAPS = frozenset(
+    frozenset(pair.split("/"))
+    for pair in (
+        "das/dass", "seit/seid", "den/denn", "wen/wenn", "wieder/wider", "im/in", "dan/dann", "wan/wann",
+        "fur/für", "uber/über", "hall/hallo", "leide/leider", "form/from",
+        "dan/dank", "par/paar", "gemach/gemacht",
+    )
+)  # fmt: skip
+
+# Combining marks belong to the letter before them: "a" + U+0308 is "ä".
+_MARKS = r"\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
+_TOKEN_RE = re.compile(rf"\r?\n|\r|[^\S\r\n]+|[^\W_](?:[^\W_]|[{_MARKS}])*|_|[^\s\w]")
+_CLUSTER_RE = re.compile(rf"[\s\S][{_MARKS}]*")
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x85\u2028\u2029]")
+_SENTENCE_BREAK_RE = re.compile(r"[\n\r\u2028\u2029]|[.!?…](?=\s)")
+_NEXT_WORD_RE = re.compile(r"[^\S\r\n]*(?:([\r\n]|\Z)|(?<=\s)([^\W\d_]))")
+_SPACE_CHARS = "\u00a0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u202f\u205f\u3000"
+_PLAIN_SPACES = str.maketrans(dict.fromkeys(_SPACE_CHARS, " "))
+
+_MAX_COMPOUND_WORDS = 4
+
+Span = tuple[int, int, str]
+RawEdit = tuple[int, int, str, str]
+Opcode = tuple[str, int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -73,11 +170,12 @@ class Hunk:
     orig_end: int
     orig_text: str
     new_text: str
-    kind: str  # "case", "punctuation", "typo", "rewrite"
+    kind: str  # "case", "punctuation", "typo", "grammar", "rewrite"
     enabled: bool
     reason: str = ""
     context_before: str = ""
     context_after: str = ""
+    group: int | None = None  # hunks that only make sense together, like the two ends of a moved word
 
     def to_dict(self) -> dict:
         return {
@@ -91,6 +189,7 @@ class Hunk:
             "reason": self.reason,
             "context_before": self.context_before,
             "context_after": self.context_after,
+            "group": self.group,
         }
 
 
@@ -124,15 +223,19 @@ class ProofreadPlan:
         }
 
 
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
 def tokenize(text: str) -> list[Token]:
     """Losslessly tokenize text into WORD, SPACE, NEWLINE, and PUNCT tokens."""
     tokens: list[Token] = []
     for match in _TOKEN_RE.finditer(text):
         val = match.group(0)
         start, end = match.span()
-        if val in ("\n", "\r\n"):
+        if val in ("\n", "\r\n", "\r"):
             kind = "NEWLINE"
-        elif val[0] in (" ", "\t"):
+        elif val.isspace():
             kind = "SPACE"
         elif val[0].isalnum():
             kind = "WORD"
@@ -142,40 +245,63 @@ def tokenize(text: str) -> list[Token]:
     return tokens
 
 
-def find_protected_spans(text: str) -> list[tuple[int, int, str]]:
+def _nfc_with_offsets(text: str) -> tuple[str, list[int] | None]:
+    """Composed text, and for each of its positions the one in the original (None: the same)."""
+    if unicodedata.is_normalized("NFC", text):
+        return text, None
+    parts: list[str] = []
+    offsets: list[int] = []
+    for match in _CLUSTER_RE.finditer(text):
+        composed = _nfc(match.group(0))
+        parts.append(composed)
+        offsets.extend([match.start()] * len(composed))
+    offsets.append(len(text))
+    return "".join(parts), offsets
+
+
+def find_protected_spans(text: str) -> list[Span]:
     """Return sorted (start, end, tag) spans that must not be auto-edited."""
-    spans: list[tuple[int, int, str]] = []
-    for idx, pattern in enumerate(_PROTECTED_PATTERNS):
-        tag = "url" if idx in (2, 3) else "protected"
-        for m in pattern.finditer(text):
-            spans.append((m.start(), m.end(), tag))
+    composed, offsets = _nfc_with_offsets(text)
+    spans: list[Span] = []
+    for tag, pattern in _PROTECTED_PATTERNS:
+        for m in pattern.finditer(composed):
+            start, end = m.span()
+            if tag == "url":
+                end = start + len(m.group(0).rstrip(_AFTER_URL))
+            if offsets:
+                start, end = offsets[start], offsets[end]
+            spans.append((start, end, tag))
     spans.sort()
     return spans
 
 
-def _overlaps_protected(
-    start: int,
-    end: int,
-    new_text: str,
-    spans: Sequence[tuple[int, int, str]],
+def _touches_protected(
+    start: int, end: int, orig_text: str, new_text: str, span: Span, ends_sentence: bool
 ) -> bool:
-    for s_start, s_end, tag in spans:
-        if start == end:
-            # Insertion strictly inside a protected span is always protected.
-            if s_start < start < s_end:
-                return True
-            # Do not glue punctuation onto URLs (breaks clickable links).
-            if tag == "url" and start == s_end and new_text and not new_text[0].isspace():
-                return True
-        else:
-            if start < s_end and end > s_start:
-                return True
-    return False
+    s_start, s_end, tag = span
+    if start == end:
+        # Insertion strictly inside a protected span is always protected.
+        if s_start < start < s_end:
+            return True
+        # Do not glue punctuation onto URLs (breaks clickable links), except to end the sentence.
+        return (
+            tag == "url"
+            and start == s_end
+            and bool(new_text)
+            and not new_text[0].isspace()
+            and not (ends_sentence and new_text in (".", "!", "?"))
+        )
+    if start >= s_end or end <= s_start:
+        return False
+    if tag == "camel" and (start, end) == (s_start, s_end) and not _LOWERCASE_BRAND.match(orig_text):
+        # "gitHub" -> "GitHub"
+        return new_text != orig_text[0].upper() + orig_text[1:]
+    return True
 
 
 def fold_german(word: str) -> str:
     """Fold German umlauts and eszett to ASCII digraphs for typo matching."""
-    w = word.casefold()
+    w = _nfc(word).casefold()
     w = w.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
     return w
 
@@ -339,15 +465,133 @@ def _is_contraction_fix(new_words: Sequence[str], new_text: str) -> bool:
     )
 
 
+def _letters(text: str) -> str:
+    return "".join(ch for ch in fold_german(text) if ch.isalnum())
+
+
+def _words(text: str) -> list[str]:
+    return [t.text for t in tokenize(text) if t.kind == "WORD"]
+
+
+def _is_line_change(orig_text: str, new_text: str) -> bool:
+    return len(_LINE_BREAK_RE.findall(orig_text)) != len(_LINE_BREAK_RE.findall(new_text))
+
+
+def _count_negations(text: str) -> int:
+    words = [fold_german(w) for w in _words(text)]
+    return sum(w in _NEGATIONS or w.startswith("kein") for w in words) + len(
+        re.findall(r"n?['’]t\b", text.casefold())
+    )
+
+
+def _flips_negation(orig_text: str, new_text: str) -> bool:
+    """Whether an edit adds or removes a "not". A misspelt negation may be corrected."""
+    if _letters(orig_text) == _letters(new_text):
+        return False  # "garnicht" -> "gar nicht", "dont" -> "don't"
+    orig_words, new_words = _words(orig_text), _words(new_text)
+    single = len(orig_words) == len(new_words) == 1
+    if single:
+        a, b = fold_german(orig_words[0]), fold_german(new_words[0])
+        if any(b == prefix + a or a == prefix + b for prefix in _NEGATING_PREFIXES):
+            return True
+    before, after = _count_negations(orig_text), _count_negations(new_text)
+    if before == after:
+        return False
+    if after > before and single:
+        real_word = a in _NOT_A_MISSPELT_NEGATION or a.startswith("ein")
+        return real_word or not _is_allowed_typo(orig_words[0], new_words[0])[0]
+    return True
+
+
+def _is_inflection(orig_word: str, new_word: str) -> bool:
+    a, b = orig_word.casefold(), new_word.casefold()
+    return any(a in group and b in group for group in _INFLECTIONS)
+
+
+def _is_doubled_word_deletion(orig_text: str, start: int, end: int, context: str) -> bool:
+    """Whether the deleted text only repeats the word right before or after it."""
+    tokens = tokenize(orig_text)
+    words = {fold_german(t.text) for t in tokens if t.kind == "WORD"}
+    if len(words) != 1 or any(t.kind not in ("WORD", "SPACE") for t in tokens) or _LINE_BREAK_RE.search(orig_text):
+        return False
+    word = words.pop()
+    if not word.isalpha() or word in _FINE_TWICE:
+        return False
+    # Far enough for the neighbour word: only an equal one counts, and that is as long as this one.
+    reach = end - start + 8
+    before = tokenize(context[max(0, start - reach) : start] + orig_text[: len(orig_text) - len(orig_text.lstrip())])
+    after = tokenize(orig_text[len(orig_text.rstrip()) :] + context[end : end + reach])
+    return any(
+        len(side) >= 2
+        and side[0].kind == "SPACE"
+        and not _LINE_BREAK_RE.search(side[0].text)
+        and side[1].kind == "WORD"
+        and fold_german(side[1].text) == word
+        for side in (before[::-1], after)
+    )
+
+
+def _changes_number(orig_text: str, new_text: str, start: int, end: int, context: str) -> bool:
+    """Whether punctuation gives a number another value: "5" -> "-5", "3,5" -> "3.5"."""
+    before, after = context[max(0, start - 1) : start], context[end : end + 1]
+    if not after.isdigit():
+        return False
+    if before.isdigit():
+        return bool(orig_text.strip() or new_text.strip())
+    return not before.isalnum() and new_text[-1:] in tuple("-+−–")
+
+
+def _is_word_split(orig_words: Sequence[str], new_text: str) -> bool:
+    return len(orig_words) == 1 and _nfc(new_text).casefold() in _WORD_SPLITS
+
+
+def _is_compound_join(orig_text: str, orig_words: Sequence[str]) -> bool:
+    separators = [t.text for t in tokenize(orig_text) if t.kind != "WORD"]
+    return (
+        2 <= len(orig_words) <= _MAX_COMPOUND_WORDS
+        and not _LINE_BREAK_RE.search(orig_text)
+        # "3,5" or "10 000" must not become another number.
+        and not any(a[-1].isdigit() and b[0].isdigit() for a, b in zip(orig_words, orig_words[1:]))
+        and all(sep.isspace() or sep in "-'’" for sep in separators)
+    )
+
+
+def _is_real_word_swap(orig_word: str, new_word: str, is_known: Callable[[str], bool]) -> bool:
+    """Whether both are words of a dictionary, so that the edit may change the meaning."""
+    orig_word, new_word = _nfc(orig_word).lower(), _nfc(new_word).lower()
+    # Dictionaries also have abbreviations like "Fr", but "fr" -> "für" is a typo.
+    if len(orig_word) <= 2 or frozenset((orig_word, new_word)) in _COMMON_SWAPS:
+        return False
+    if not (is_known(orig_word) and is_known(new_word)):
+        return False
+    if is_known is dictionary.is_known_word:
+        # "par" is an English word, but "par" -> "paar" in a German text is a typo.
+        return bool(dictionary.known_languages(orig_word) & dictionary.known_languages(new_word))
+    return True
+
+
 def classify_edit(
     orig_text: str,
     new_text: str,
     orig_start: int,
     orig_end: int,
-    protected_spans: Sequence[tuple[int, int, str]],
+    protected_spans: Sequence[Span],
+    *,
+    context: str = "",
+    ends_sentence: bool = False,
+    is_known: Callable[[str], bool] | None = None,
 ) -> tuple[str, bool, str]:
-    """Classify a single atomic edit into (kind, default_enabled, reason)."""
-    if _overlaps_protected(orig_start, orig_end, new_text, protected_spans):
+    """Classify a single atomic edit into (kind, default_enabled, reason).
+
+    context is the whole original text that the offsets refer to. ends_sentence says that a
+    sentence may end at this position. is_known looks a word up in a dictionary; None uses
+    the ones of the system.
+    """
+    orig_text, new_text = _nfc(orig_text), _nfc(new_text)
+    if any(
+        _touches_protected(orig_start, orig_end, orig_text, new_text, span, ends_sentence)
+        for span in protected_spans
+    ):
         return "rewrite", False, "protected"
 
     if _is_case_only(orig_text, new_text):
@@ -356,14 +600,22 @@ def classify_edit(
     # Pure punctuation / whitespace adjustments (comma, period, hyphen, quotes).
     if _is_pure_punct_or_space(orig_text) and _is_pure_punct_or_space(new_text):
         # Do not auto-delete newlines or insert/remove blank lines.
-        if orig_text.count("\n") != new_text.count("\n"):
+        if _is_line_change(orig_text, new_text):
             return "rewrite", False, "newline-change"
+        if _changes_number(orig_text, new_text, orig_start, orig_end, context):
+            return "rewrite", False, "contains-digits"
         # Allow adding/updating punctuation (and space <-> hyphen, spacing after punct).
         if any(ch in PUNCT_CHARS for ch in orig_text) or any(ch in PUNCT_CHARS for ch in new_text):
             return "punctuation", True, "punctuation"
         # Pure space count fix (e.g., double space -> single space).
         if orig_text.strip() == "" and new_text.strip() == "":
             return "punctuation", True, "whitespace"
+
+    if not new_text and _is_doubled_word_deletion(orig_text, orig_start, orig_end, context):
+        return "typo", True, "doubled-word"
+
+    if _flips_negation(orig_text, new_text):
+        return "rewrite", False, "negation"
 
     # Single word -> single word.
     orig_toks = tokenize(orig_text)
@@ -374,28 +626,32 @@ def classify_edit(
         and orig_toks[0].kind == "WORD"
         and new_toks[0].kind == "WORD"
     ):
-        is_typo, reason = _is_allowed_typo(orig_toks[0].text, new_toks[0].text)
-        if is_typo:
-            return "typo", True, reason
-        return "rewrite", False, reason or "word-replacement"
+        if _is_inflection(orig_text, new_text):
+            return "grammar", False, "inflection"
+        is_typo, reason = _is_allowed_typo(orig_text, new_text)
+        if not is_typo:
+            return "rewrite", False, reason or "word-replacement"
+        if _is_real_word_swap(orig_text, new_text, is_known or is_known_word):
+            return "rewrite", False, "real-word-swap"
+        return "typo", True, reason
 
-    # German compound join/split preserving exact letters (e.g. "druck platte" -> "Druckplatte").
+    # Joining or splitting words while keeping the exact letters (e.g. "druck platte" -> "Druckplatte").
     orig_words = [t.text for t in orig_toks if t.kind == "WORD"]
     new_words = [t.text for t in new_toks if t.kind == "WORD"]
-    if orig_words and new_words:
-        orig_joined = fold_german("".join(orig_words))
-        new_joined = fold_german("".join(new_words))
-        if orig_joined == new_joined and _is_pure_punct_or_space(
-            "".join(t.text for t in orig_toks if t.kind != "WORD")
-        ) and _is_pure_punct_or_space(
-            "".join(t.text for t in new_toks if t.kind != "WORD")
-        ):
-            if len(orig_words) == 2 and len(new_words) == 1:
-                return "typo", True, "compound-join"
-            if len(orig_words) == 1 and len(new_words) == 2 and "-" in new_text:
-                return "punctuation", True, "hyphenation"
-            if len(orig_words) == 1 and len(new_words) == 2 and _is_contraction_fix(new_words, new_text):
-                return "punctuation", True, "apostrophe"
+    if (
+        orig_words
+        and new_words
+        and fold_german("".join(orig_words)) == fold_german("".join(new_words))
+        and all(t.kind == "WORD" or _is_pure_punct_or_space(t.text) for t in (*orig_toks, *new_toks))
+    ):
+        if len(new_toks) == 1 and _is_compound_join(orig_text, orig_words):
+            return "typo", True, "compound-join"
+        if _is_word_split(orig_words, new_text):
+            return "typo", True, "word-split"
+        if len(orig_words) == 1 and len(new_words) == 2 and "-" in new_text:
+            return "punctuation", True, "hyphenation"
+        if len(orig_words) == 1 and len(new_words) == 2 and _is_contraction_fix(new_words, new_text):
+            return "punctuation", True, "apostrophe"
 
     return "rewrite", False, "rewrite"
 
@@ -404,13 +660,164 @@ def _join_tokens(tokens: Sequence[Token]) -> str:
     return "".join(t.text for t in tokens)
 
 
-def _token_span(tokens: Sequence[Token], idx1: int, idx2: int, orig_len: int) -> tuple[int, int]:
-    if idx1 < idx2:
-        return tokens[idx1].start, tokens[idx2 - 1].end
-    if idx1 < len(tokens):
-        pos = tokens[idx1].start
-        return pos, pos
-    return orig_len, orig_len
+def _key(token: Token) -> tuple[str, str]:
+    """What the diff compares. Equal keys can still differ in case, umlauts or kind of space."""
+    if token.kind == "WORD":
+        # A word merged by _merge_compounds() contains spaces or hyphens.
+        text = fold_german(token.text)
+        return "WORD", text if text.isalnum() else _letters(text)
+    if token.kind == "NEWLINE":
+        return "NEWLINE", "\n"
+    return token.kind, _nfc(token.text.translate(_PLAIN_SPACES))
+
+
+def _same_text(a: Token, b: Token) -> bool:
+    """Whether there is nothing to correct. Models can't keep non-breaking spaces or the
+    Unicode normalization, so such a difference is no edit and the original stays."""
+    if a.kind == "WORD" or b.kind == "WORD":
+        return _nfc(a.text) == _nfc(b.text)
+    return _key(a) == _key(b)
+
+
+def _parts(token: Token) -> list[Token]:
+    """The tokens of a word merged by _merge_compounds(); any other token as it is."""
+    if token.kind != "WORD":
+        return [token]
+    return [Token(t.kind, t.text, token.start + t.start, token.start + t.end) for t in tokenize(token.text)]
+
+
+def _compound_candidates(tokens: Sequence[Token]) -> Iterator[tuple[int, int, str]]:
+    """(first, last + 1, joined key) of 2 to 4 words with one space or hyphen in between."""
+    for first, token in enumerate(tokens):
+        if token.kind != "WORD":
+            continue
+        key = fold_german(token.text)
+        for last in range(first + 2, min(len(tokens), first + 2 * _MAX_COMPOUND_WORDS - 1), 2):
+            gap = tokens[last - 1]
+            if tokens[last].kind != "WORD" or not (gap.kind == "SPACE" or gap.text == "-"):
+                break
+            key += fold_german(tokens[last].text)
+            yield first, last + 1, key
+
+
+def _merge_compounds(orig: list[Token], corr: list[Token]) -> tuple[list[Token], list[Token]]:
+    """Turn words that the other side writes as one word into a single token.
+
+    Otherwise the diff pairs the spaces inside "daten bank verbindung" with the ones around
+    "Datenbankverbindung", and the words next to it end up in the same change.
+    """
+    joined: set[str] = set()
+    for tokens, other in ((orig, corr), (corr, orig)):
+        single = {fold_german(t.text) for t in other if t.kind == "WORD"}
+        joined.update(key for _, _, key in _compound_candidates(tokens) if key in single)
+    if not joined:
+        return orig, corr
+
+    def merge(tokens: list[Token]) -> list[Token]:
+        ends = {first: end for first, end, key in _compound_candidates(tokens) if key in joined}
+        merged: list[Token] = []
+        i = 0
+        while i < len(tokens):
+            end = ends.get(i, i + 1)
+            group = tokens[i:end]
+            merged.append(Token(group[0].kind, _join_tokens(group), group[0].start, group[-1].end))
+            i = end
+        return merged
+
+    return merge(orig), merge(corr)
+
+
+# Above this many comparisons, SequenceMatcher gets slow on texts that repeat their words.
+_SMALL_BLOCK = 10_000
+_RESYNC_DISTANCE = 32
+_CHUNK = 64
+# distance -> how to divide it between both sides. The most even split comes first, because a
+# replaced word is more common than an added one.
+_SPLITS = [
+    sorted(range(distance + 1), key=lambda x, distance=distance: abs(2 * x - distance))
+    for distance in range(_RESYNC_DISTANCE + 1)
+]
+
+
+def _align_block(a: Sequence[Hashable], b: Sequence[Hashable], i1: int, i2: int, j1: int, j2: int) -> list[Opcode]:
+    """Opcodes for a[i1:i2] and b[j1:j2]."""
+    matcher = difflib.SequenceMatcher(None, a[i1:i2], b[j1:j2], autojunk=False)
+    return [(tag, i1 + x1, i1 + x2, j1 + y1, j1 + y2) for tag, x1, x2, y1, y2 in matcher.get_opcodes()]
+
+
+def _find_resync(
+    a: Sequence[Hashable], b: Sequence[Hashable], i1: int, i2: int, j1: int, j2: int, run: int
+) -> tuple[int, int] | None:
+    """Closest place after a difference where both sides go on with the same run of keys."""
+    for distance in range(1, _RESYNC_DISTANCE + 1):
+        for x in _SPLITS[distance]:
+            i, j = i1 + x, j1 + distance - x
+            if i + run <= i2 and j + run <= j2 and a[i : i + run] == b[j : j + run]:
+                return i, j
+    return None
+
+
+def _align_keys(
+    a: Sequence[Hashable], b: Sequence[Hashable], i1: int, i2: int, j1: int, j2: int, run: int = 4
+) -> Iterator[Opcode]:
+    """Like _align_block(), but cuts large blocks into small ones, so the time stays linear."""
+    while (i2 - i1) * (j2 - j1) > _SMALL_BLOCK:
+        size = 0
+        while i1 + size < i2 and j1 + size < j2 and a[i1 + size] == b[j1 + size]:
+            size += 1
+        if size:
+            yield "equal", i1, i1 + size, j1, j1 + size
+            i1, j1 = i1 + size, j1 + size
+            continue
+        found = _find_resync(a, b, i1, i2, j1, j2, run)
+        if found:
+            block = _align_block(a, b, i1, found[0], j1, found[1])
+        else:
+            # Hardly anything in common here. Go on after the last match of the next chunk.
+            block = _align_block(a, b, i1, min(i2, i1 + _CHUNK), j1, min(j2, j1 + _CHUNK))
+            if len(block) > 1 and block[-1][0] != "equal":
+                block.pop()
+        yield from block
+        _, _, i1, _, j1 = block[-1]
+    yield from _align_block(a, b, i1, i2, j1, j2)
+
+
+def _lines(keys: Sequence[tuple[str, str]], start: int, end: int) -> list[int]:
+    """Start of every line in keys[start:end], and the end."""
+    starts = [start, *(i + 1 for i in range(start, end - 1) if keys[i][0] == "NEWLINE")]
+    return [*starts, end] if start < end else [start]
+
+
+def _align(a: Sequence[tuple[str, str]], b: Sequence[tuple[str, str]]) -> Iterator[Opcode]:
+    """Align two texts: first what is the same at both ends, then by line, then by word."""
+    shortest = min(len(a), len(b))
+    prefix = 0
+    while prefix < shortest and a[prefix] == b[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < shortest - prefix and a[-1 - suffix] == b[-1 - suffix]:
+        suffix += 1
+    if prefix:
+        yield "equal", 0, prefix, 0, prefix
+    a_lines, b_lines = _lines(a, prefix, len(a) - suffix), _lines(b, prefix, len(b) - suffix)
+    a_rows = [tuple(a[x:y]) for x, y in zip(a_lines, a_lines[1:])]
+    b_rows = [tuple(b[x:y]) for x, y in zip(b_lines, b_lines[1:])]
+    for tag, i1, i2, j1, j2 in _align_keys(a_rows, b_rows, 0, len(a_rows), 0, len(b_rows), run=2):
+        if tag == "equal":
+            yield "equal", a_lines[i1], a_lines[i2], b_lines[j1], b_lines[j2]
+        elif i2 - i1 == j2 - j1 and all(map(_is_same_line, a_rows[i1:i2], b_rows[j1:j2])):
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                yield from _align_keys(a, b, a_lines[i], a_lines[i + 1], b_lines[j], b_lines[j + 1])
+        else:
+            yield from _align_keys(a, b, a_lines[i1], a_lines[i2], b_lines[j1], b_lines[j2])
+    if suffix:
+        yield "equal", len(a) - suffix, len(a), len(b) - suffix, len(b)
+
+
+def _is_same_line(a: Sequence[tuple[str, str]], b: Sequence[tuple[str, str]]) -> bool:
+    """Whether one line can be the corrected version of the other."""
+    a_words, b_words = ({text for kind, text in row if kind == "WORD"} for row in (a, b))
+    return bool(a_words & b_words) or not (a_words or b_words)
 
 
 def _split_replace_block(
@@ -418,13 +825,13 @@ def _split_replace_block(
     corr_slice: Sequence[Token],
     orig_start: int,
     orig_end: int,
-) -> list[tuple[int, int, str, str]]:
+) -> list[RawEdit]:
     """Decompose a SequenceMatcher replace block into fine-grained atomic edits.
 
     Separates trailing/leading punctuation and pairs words using German-folded
     keys so typos next to punctuation or rewrites stay independent hunks.
     """
-    edits: list[tuple[int, int, str, str]] = []
+    edits: list[RawEdit] = []
     o = list(orig_slice)
     c = list(corr_slice)
 
@@ -444,7 +851,7 @@ def _split_replace_block(
         return edits
 
     # 2. Peel trailing pure-punctuation tokens attached to a replaced word.
-    tail_edits: list[tuple[int, int, str, str]] = []
+    tail_edits: list[RawEdit] = []
     while c and c[-1].kind == "PUNCT" and (not o or o[-1].kind != "PUNCT"):
         punct = c.pop()
         pos = o[-1].end if o else orig_end
@@ -456,7 +863,7 @@ def _split_replace_block(
     # 3. Peel leading punctuation insertion before a replaced word (e.g. quotes).
     while c and c[0].kind == "PUNCT" and (not o or o[0].kind != "PUNCT"):
         punct = c.pop(0)
-        pos = o[0].start if o else orig_start
+        pos = o[0].start if o else after_popped_pos
         edits.append((pos, pos, "", punct.text))
 
     if not o and not c:
@@ -465,16 +872,14 @@ def _split_replace_block(
     # 4. If both sides have multiple tokens, sub-align using German-folded keys
     #    and space/punct structure so typos and adjacent rewrites split cleanly.
     if len(o) > 1 or len(c) > 1:
-        o_keys = [(t.kind, fold_german(t.text) if t.kind == "WORD" else t.text) for t in o]
-        c_keys = [(t.kind, fold_german(t.text) if t.kind == "WORD" else t.text) for t in c]
-        sub = difflib.SequenceMatcher(None, o_keys, c_keys, autojunk=False)
-        opcodes = sub.get_opcodes()
+        o_keys, c_keys = [_key(t) for t in o], [_key(t) for t in c]
+        opcodes = list(_align_block(o_keys, c_keys, 0, len(o), 0, len(c)))
         # Only use sub-alignment if it actually finds an anchor.
         if any(tag == "equal" for tag, *_ in opcodes):
             for tag, i1, i2, j1, j2 in opcodes:
                 if tag == "equal":
                     for oi, ci in zip(o[i1:i2], c[j1:j2]):
-                        if oi.text != ci.text:
+                        if not _same_text(oi, ci):
                             edits.append((oi.start, oi.end, oi.text, ci.text))
                 else:
                     s_start = o[i1].start if i1 < i2 else (o[i1].start if i1 < len(o) else (o[-1].end if o else orig_end))
@@ -485,16 +890,16 @@ def _split_replace_block(
         # Check same-length 1-to-1 alternating WORD/SPACE sequences (e.g. "laeuft gut" -> "läuft super").
         if len(o) == len(c) and all(a.kind == b.kind for a, b in zip(o, c)):
             for oi, ci in zip(o, c):
-                if oi.text != ci.text:
+                if not _same_text(oi, ci):
                     edits.append((oi.start, oi.end, oi.text, ci.text))
             return edits + tail_edits
 
     # 5. Fallback: single atomic replacement for the remaining slice.
-    rem_start = o[0].start if o else orig_start
-    rem_end = o[-1].end if o else orig_start
+    rem_start = o[0].start if o else after_popped_pos
+    rem_end = o[-1].end if o else after_popped_pos
     rem_orig = _join_tokens(o)
     rem_corr = _join_tokens(c)
-    if rem_orig != rem_corr:
+    if _nfc(rem_orig) != _nfc(rem_corr):
         edits.append((rem_start, rem_end, rem_orig, rem_corr))
     return edits + tail_edits
 
@@ -515,23 +920,106 @@ def sanitize_model_output(original: str, raw_output: str) -> str:
     # Strip surrounding triple-backtick fences only if original had no fences.
     stripped = text.strip()
     if "```" not in original and stripped.startswith("```") and stripped.endswith("```"):
-        lines = stripped.splitlines()
+        lines = stripped.split("\n")
         if len(lines) >= 2:
             text = "\n".join(lines[1:-1])
 
     # Preserve leading/trailing whitespace of the original text.
-    lead_match = re.match(r"^[ \t\n]*", original)
-    trail_match = re.search(r"[ \t\n]*$", original)
+    lead_match = re.match(r"\s*", original)
+    trail_match = re.search(r"(?<!\s)\s*\Z", original)
     orig_lead = lead_match.group(0) if lead_match else ""
     orig_trail = trail_match.group(0) if trail_match else ""
-    core = text.strip(" \t\n")
+    core = text.strip()
     if not core:
         return text
     return f"{orig_lead}{core}{orig_trail}"
 
 
-def build_plan(original: str, raw_model_output: str) -> ProofreadPlan:
-    """Diff model output against original and classify every hunk safely."""
+def _raw_edits(original: str, corrected: str) -> list[RawEdit]:
+    """All differences as (start, end, original text, new text), in the order of the text."""
+    orig_tokens, corr_tokens = _merge_compounds(tokenize(original), tokenize(corrected))
+    # Case and umlauts are folded, so that capitalization fixes act as anchors!
+    ops = _align([_key(t) for t in orig_tokens], [_key(t) for t in corr_tokens])
+    edits: list[RawEdit] = []
+    for tag, i1, i2, j1, j2 in ops:
+        if tag == "equal":
+            for oi, ci in zip(orig_tokens[i1:i2], corr_tokens[j1:j2]):
+                if _same_text(oi, ci):
+                    continue
+                o_parts, c_parts = _parts(oi), _parts(ci)
+                if len(o_parts) > 1 and len(c_parts) > 1:
+                    edits.extend(_split_replace_block(o_parts, c_parts, oi.start, oi.end))
+                else:
+                    edits.append((oi.start, oi.end, oi.text, ci.text))
+            continue
+        o_slice = [part for t in orig_tokens[i1:i2] for part in _parts(t)]
+        c_slice = [part for t in corr_tokens[j1:j2] for part in _parts(t)]
+        start = orig_tokens[i1].start if i1 < len(orig_tokens) else len(original)
+        end = o_slice[-1].end if o_slice else start
+        if tag == "replace":
+            edits.extend(_split_replace_block(o_slice, c_slice, start, end))
+        else:
+            edits.append((start, end, _join_tokens(o_slice), _join_tokens(c_slice)))
+    edits = [e for e in edits if e[2] != e[3]]
+    edits.sort(key=lambda e: (e[0], e[1]))
+    return edits
+
+
+def _sentence_may_end(original: str, pos: int, replacements: dict[int, str]) -> bool:
+    """Whether the text or line ends here, or the next word is capitalized after the correction."""
+    following = _NEXT_WORD_RE.match(original, pos)
+    if not following:
+        return False
+    if following[2] is None:
+        return True
+    return replacements.get(following.start(2), following[2])[:1].isupper()
+
+
+def _group_moved_words(original: str, hunks: Sequence[Hunk]) -> None:
+    """Give the deletion and the insertion of a moved word the same group.
+
+    Only one of the two would lose the word or double it, so both start switched off.
+    """
+    open_ends: dict[tuple[str, ...], list[Hunk]] = {}
+    last_group = 0
+    for h in hunks:
+        if bool(h.orig_text) == bool(h.new_text):
+            continue
+        words = tuple(fold_german(w) for w in _words(h.orig_text or h.new_text))
+        if not words:
+            continue
+        candidates = open_ends.setdefault(words, [])
+        partner = next((c for c in reversed(candidates) if bool(c.orig_text) != bool(h.orig_text)), None)
+        if partner is None or _SENTENCE_BREAK_RE.search(original[partner.orig_end : h.orig_start + 1]):
+            candidates.append(h)
+            continue
+        candidates.remove(partner)
+        last_group += 1
+        for end in (partner, h):
+            end.group = last_group
+            end.kind, end.enabled = "rewrite", False
+            if end.reason != "protected":
+                end.reason = "moved-word"
+
+
+def _look_up_edited_words(edits: Iterable[RawEdit]) -> None:
+    """Ask for all words at once. One by one, every word would start hunspell again."""
+    words: set[str] = set()
+    for _, _, orig_text, new_text in edits:
+        if orig_text.isalpha() and new_text.isalpha() and _is_allowed_typo(orig_text, new_text)[0]:
+            words.update((orig_text, new_text))
+    if words:
+        dictionary.preload_words(words)
+
+
+def build_plan(
+    original: str, raw_model_output: str, *, is_known: Callable[[str], bool] | None = None
+) -> ProofreadPlan:
+    """Diff model output against original and classify every hunk safely.
+
+    is_known tells whether a word is in a dictionary. Without it, the dictionaries of the
+    system are used if there are any.
+    """
     norm_orig = original.replace("\r\n", "\n")
     cleaned = sanitize_model_output(norm_orig, raw_model_output)
 
@@ -547,41 +1035,25 @@ def build_plan(original: str, raw_model_output: str) -> ProofreadPlan:
             warning="Leere Antwort vom Modell erhalten.",
         )
 
-    orig_tokens = tokenize(norm_orig)
-    corr_tokens = tokenize(cleaned)
     protected_spans = find_protected_spans(norm_orig)
+    raw_edits = _raw_edits(norm_orig, cleaned)
+    is_known = is_known or is_known_word
+    if is_known is dictionary.is_known_word:
+        _look_up_edited_words(raw_edits)
+    replacements = {start: n_txt for start, _, o_txt, n_txt in raw_edits if o_txt}
 
-    # Align case-insensitively on WORD tokens so capitalization fixes act as anchors!
-    orig_keys = [(t.kind, t.text.casefold() if t.kind == "WORD" else t.text) for t in orig_tokens]
-    corr_keys = [(t.kind, t.text.casefold() if t.kind == "WORD" else t.text) for t in corr_tokens]
-
-    matcher = difflib.SequenceMatcher(None, orig_keys, corr_keys, autojunk=False)
-    raw_edits: list[tuple[int, int, str, str]] = []
-
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            for oi, ci in zip(orig_tokens[i1:i2], corr_tokens[j1:j2]):
-                if oi.text != ci.text:
-                    raw_edits.append((oi.start, oi.end, oi.text, ci.text))
-        elif tag == "insert":
-            pos, _ = _token_span(orig_tokens, i1, i1, len(norm_orig))
-            raw_edits.append((pos, pos, "", _join_tokens(corr_tokens[j1:j2])))
-        elif tag == "delete":
-            s_start, s_end = _token_span(orig_tokens, i1, i2, len(norm_orig))
-            raw_edits.append((s_start, s_end, _join_tokens(orig_tokens[i1:i2]), ""))
-        elif tag == "replace":
-            s_start, s_end = _token_span(orig_tokens, i1, i2, len(norm_orig))
-            raw_edits.extend(
-                _split_replace_block(orig_tokens[i1:i2], corr_tokens[j1:j2], s_start, s_end)
-            )
-
-    # Sort and build Hunk objects.
-    raw_edits.sort(key=lambda e: (e[0], e[1]))
     hunks: list[Hunk] = []
-    for idx, (s_start, s_end, o_txt, n_txt) in enumerate(raw_edits):
-        if o_txt == n_txt:
-            continue
-        kind, enabled, reason = classify_edit(o_txt, n_txt, s_start, s_end, protected_spans)
+    for s_start, s_end, o_txt, n_txt in raw_edits:
+        kind, enabled, reason = classify_edit(
+            o_txt,
+            n_txt,
+            s_start,
+            s_end,
+            protected_spans,
+            context=norm_orig,
+            ends_sentence=_sentence_may_end(norm_orig, s_end, replacements),
+            is_known=is_known,
+        )
         ctx_before, ctx_after = _context_snippet(norm_orig, s_start, s_end)
         hunks.append(
             Hunk(
@@ -598,10 +1070,12 @@ def build_plan(original: str, raw_model_output: str) -> ProofreadPlan:
             )
         )
 
+    _group_moved_words(norm_orig, hunks)
+
     # Sanity guard: flag severe length drift or excessive rewrites.
     suspicious = False
     warning = ""
-    orig_word_count = sum(1 for t in orig_tokens if t.kind == "WORD")
+    orig_word_count = len(_words(norm_orig))
     if len(norm_orig.strip()) >= 20:
         ratio = len(cleaned.strip()) / max(1, len(norm_orig.strip()))
         if ratio < 0.55 or ratio > 1.75:
@@ -614,7 +1088,7 @@ def build_plan(original: str, raw_model_output: str) -> ProofreadPlan:
                 h.enabled = False
     if not suspicious and orig_word_count >= 5:
         rewrite_words = sum(
-            max(1, sum(1 for t in tokenize(h.orig_text) if t.kind == "WORD"))
+            max(1, len(_words(h.orig_text)))
             for h in hunks
             if h.kind == "rewrite" and h.reason != "protected"
         )

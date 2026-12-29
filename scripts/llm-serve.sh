@@ -12,10 +12,18 @@
 #   LLM_OFF_FILE  exists while the server is switched off
 #   LLM_BACKEND   cpu (default), vulkan or cuda
 #   LLM_PORT      default 18475
-#   LLM_CONTEXT   context size in tokens, default 4096
+#   LLM_CONTEXT   context size in tokens for each request, default 4096
 #   LLM_THREADS   CPU threads; empty lets llama-server decide
 #   LLM_VULKAN_WAIT_SECONDS    how long to wait for the GPU at boot, default 20
 #   LLM_HEALTHY_AFTER_SECONDS  when to forget earlier crashes, default 600
+#
+# For tuning, all optional:
+#
+#   PROOFREAD_SPEC_NGRAM_N  how many repeated tokens start a guess, default 1
+#   PROOFREAD_SPEC_NGRAM_M  how many tokens to guess, default 3 on the CPU, 8 on a GPU
+#   PROOFREAD_PARALLEL      requests at the same time on a GPU, default 4; always 1 on
+#                           the CPU
+#   PROOFREAD_CTX_SIZE      context for all of them together, default LLM_CONTEXT for each
 #
 # `llm-serve.sh stopped` is the unit's ExecStopPost.
 set -euo pipefail
@@ -101,6 +109,30 @@ case $backend in
     exit 2
     ;;
 esac
+
+# Only now is it known whether the GPU works.
+case $backend in
+  cpu | cpu-fallback)
+    draft_tokens=3 # a wrong guess costs as much time as a right one
+    parallel=1
+    ;;
+  *)
+    draft_tokens=8
+    parallel=${PROOFREAD_PARALLEL:-4}
+    ;;
+esac
+match_tokens=${PROOFREAD_SPEC_NGRAM_N:-1}
+draft_tokens=${PROOFREAD_SPEC_NGRAM_M:-$draft_tokens}
+context=${LLM_CONTEXT:-4096}
+for number in "$match_tokens" "$draft_tokens" "$parallel" "$context" "${PROOFREAD_CTX_SIZE:-1}"; do
+  if ! [[ $number =~ ^[1-9][0-9]*$ ]]; then
+    echo "The PROOFREAD_* settings and LLM_CONTEXT must be positive whole numbers, not '$number'." >&2
+    exit 2
+  fi
+done
+# llama-server divides its context among the parallel requests.
+context=${PROOFREAD_CTX_SIZE:-$((context * parallel))}
+
 status_file backend
 echo "$backend" >"$run_dir/backend"
 
@@ -113,8 +145,8 @@ args=(
   --offline
   --no-webui
   --no-slots
-  --parallel 1
-  --ctx-size "${LLM_CONTEXT:-4096}"
+  --parallel "$parallel"
+  --ctx-size "$context"
   --cont-batching
   --flash-attn on
   --cache-type-k f16
@@ -133,8 +165,8 @@ args=(
   --cache-ram 0
   # Corrections repeat most of the input, so guessing from it pays off.
   --spec-type ngram-simple
-  --spec-ngram-simple-size-n 3
-  --spec-ngram-simple-size-m 16
+  --spec-ngram-simple-size-n "$match_tokens"
+  --spec-ngram-simple-size-m "$draft_tokens"
   --spec-ngram-simple-min-hits 1
 )
 if [ -n "${LLM_THREADS:-}" ]; then

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import replace
+import http.server
 import io
 import json
 import os
@@ -28,12 +29,15 @@ from proofread.client import (
 from proofread.config import EndpointConfig, ProofreadConfig, load_config
 from proofread.messages import error_text
 from proofread.prompts import PRESETS
-from proofread.review import LoadTask, check_loader, format_meta, format_model
+from proofread.review import LoadTask, build_streaming_plan, check_loader, format_meta, format_model
 from tests.stub_server import StubServer
 
 
 class RequestTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._xdg_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._xdg_tmp.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self._xdg_tmp.name}))
         self.stub = StubServer()
         self.addCleanup(self.stub.close)
 
@@ -82,6 +86,28 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(result.text, "Hallo Welt.")
         self.assertEqual(result.timings["cache_n"], 400)
         self.assertEqual([(p.phase, p.fraction) for p in seen][:3], [("reading", 0.5), ("writing", 0.5), ("writing", 1.0)])
+
+    def test_progress_has_the_text_so_far(self) -> None:
+        seen = []
+        request_correction("hallo welt", self.stub.endpoint(), on_progress=seen.append)
+        self.assertEqual([p.text for p in seen][:3], ["", "Hallo", "Hallo Welt."])
+
+    def test_only_a_rejected_parameter_is_worth_another_request(self) -> None:
+        text = "dieser text nennt cache_prompt und context length"
+        for message, status, kind, sent in (
+            ("the request exceeds the available context size", 400, "too-long", 1),
+            ("This model's maximum context length is 4096 tokens", 422, "too-long", 1),
+            ("messages: field required", 400, "http", 1),
+            (f"invalid request: {text}", 400, "http", 1),
+            ("Unrecognized request argument supplied: cache_prompt", 400, "http", 3),
+            ("model does not support thinking", 400, "http", 3),
+            ("unknown parameter", 500, "http", 1),
+        ):
+            self.stub.requests.clear()
+            self.stub.status, self.stub.error = status, {"error": {"message": message}}
+            with self.subTest(message), self.assertRaises(ProofreadClientError) as caught:
+                request_correction(text, self.stub.endpoint())
+            self.assertEqual((caught.exception.kind, len(self.stub.requests)), (kind, sent))
 
     def test_cut_off_answers_are_never_used(self) -> None:
         for reason, kind in ((None, "bad-answer"), ("length", "too-long")):
@@ -211,6 +237,229 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(ask.call_count, 2)
 
 
+class EchoServer(StubServer):
+    """Corrects "fehlr" to "Fehler". `modes` says for which paragraphs it fails, and how."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.modes: dict[str, str] = {}
+
+    @property
+    def texts(self) -> list[str]:
+        return [request["messages"][1]["content"] for request in self.requests]
+
+    def _reply(self, handler: http.server.BaseHTTPRequestHandler) -> None:
+        text = self.texts[-1]
+        mode = self.modes.get(text, "")
+        self.answer = "" if mode == "empty" else text.replace("fehlr", "Fehler")
+        self.finish_reason = {"length": "length", "drop": None}.get(mode, "stop")
+        self.status = 500 if mode == "500" else 200
+        if mode == "silent":
+            time.sleep(0.5)
+        super()._reply(handler)
+
+
+class ParagraphTests(unittest.TestCase):
+    def setUp(self) -> None:
+        client.clear_cache()
+        self.addCleanup(client.clear_cache)
+        self.stub = EchoServer()
+        self.addCleanup(self.stub.close)
+
+    def check(self, text: str, **options: object) -> client.CompletionResult:
+        return proofread_with_fallback(text, self.stub.config(), **options)
+
+    def test_splitting_loses_nothing(self) -> None:
+        for text, paragraphs in (
+            ("eins", ["eins"]),
+            ("eins\nzwei", ["eins\nzwei"]),
+            ("eins\n\n\n  zwei \n \t\ndrei\n", ["eins", "zwei", "drei"]),
+            ("eins\r\n\r\nzwei", ["eins", "zwei"]),
+            ("so:\n```py\nx = 1\n\ny = 2\n```\nund dann", ["so:", "und dann"]),
+            ("~~~\na\n~~~\n\neins", ["eins"]),
+            ("- eins\n\n  ```\n  x\n\n  y\n  ```\n\n- zwei", ["- eins", "- zwei"]),
+            ("eins\n\n---\n\n42", ["eins"]),
+            ("```\nnie geschlossen\n\nzwei", ["```\nnie geschlossen", "zwei"]),
+            ("Hallo Anna,\n\nich komme.\n\nBis dann", ["Hallo Anna,\n\nich komme.", "Bis dann"]),
+            ("", []),
+        ):
+            with self.subTest(text):
+                parts = client.split_paragraphs(text)
+                self.assertEqual("".join(part.text for part in parts), text)
+                self.assertEqual([part.body for part in parts if part.is_paragraph], paragraphs)
+
+    def test_code_and_empty_lines_are_never_sent(self) -> None:
+        text = "\n  ein fehlr\n\n\n```\nfehlr = 1\n\nfehlr\n```\nnoch ein fehlr \r\n\r\nende\n"
+        self.assertEqual(self.check(text).text, text.replace("ein fehlr", "ein Fehler"))
+        self.assertEqual(self.stub.texts, ["ein fehlr", "noch ein fehlr", "ende"])
+        self.stub.requests.clear()
+        code = "```\nfehlr\n```"
+        self.assertEqual(self.check(code).text, code)
+        self.assertEqual(self.stub.requests, [])
+
+    def test_a_single_paragraph_is_one_plain_request(self) -> None:
+        for _ in range(2):
+            self.assertEqual(self.check("ein fehlr").text, "ein Fehler")
+        self.assertEqual(self.stub.texts, ["ein fehlr"] * 2)
+
+    def test_a_second_check_sends_only_what_changed(self) -> None:
+        self.check("ein fehlr\n\nzwei\n\ndrei")
+        self.stub.requests.clear()
+        self.assertEqual(self.check("ein fehlr\n\nzwei fehlr\n\ndrei").text, "ein Fehler\n\nzwei Fehler\n\ndrei")
+        self.assertEqual(self.stub.texts, ["zwei fehlr"])
+        # Another instruction or model has other answers.
+        self.stub.requests.clear()
+        proofread_with_fallback("zwei\n\ndrei", self.stub.config(system_prompt="Nur Kommas."))
+        self.check("zwei\n\ndrei")
+        self.assertEqual(self.stub.texts, ["zwei", "drei"])
+        client.clear_cache()
+        self.check("zwei\n\ndrei")
+        self.assertEqual(len(self.stub.texts), 4)
+
+    def test_the_cache_is_bounded(self) -> None:
+        with mock.patch.object(client, "_CACHE_SIZE", 2):
+            self.check("eins\n\nzwei\n\ndrei")
+            self.stub.requests.clear()
+            self.check("drei\n\nzwei\n\neins")
+        self.assertEqual(self.stub.texts, ["eins"])
+
+    def test_finished_paragraphs_survive_a_failure(self) -> None:
+        text = "ein fehlr\n\nzwei fehlr\n\ndrei fehlr"
+        for mode, result, missing in (
+            ("drop", "ein Fehler\n\nzwei fehlr\n\ndrei fehlr", 2),
+            ("silent", "ein Fehler\n\nzwei fehlr\n\ndrei fehlr", 2),
+            ("500", "ein Fehler\n\nzwei fehlr\n\ndrei fehlr", 2),
+            ("empty", "ein Fehler\n\nzwei fehlr\n\ndrei fehlr", 2),
+            ("length", "ein Fehler\n\nzwei fehlr\n\ndrei Fehler", 1),  # only this one is too long
+        ):
+            client.clear_cache()
+            self.stub.modes = {"zwei fehlr": mode}
+            config = replace(self.stub.config(), request_timeout_s=0.2 if mode == "silent" else 5)
+            with self.subTest(mode), self.assertLogs(client.__name__, "WARNING"):
+                done = proofread_with_fallback(text, config)
+                self.assertEqual((done.text, done.partial), (result, True))
+                self.assertIn(f"{missing} von 3 Absätzen", done.warning)
+
+    def test_the_review_says_what_is_missing(self) -> None:
+        self.stub.modes = {"zwei fehlr": "drop"}
+        with self.assertLogs(client.__name__, "WARNING"):
+            checked = check_loader("ein fehlr\n\nzwei fehlr", self.stub.config())(CancelToken(), lambda _: None)
+        self.assertEqual([hunk.orig_text for hunk in checked.plan.hunks], ["fehlr"])  # and no deletion
+        self.assertIn("1 von 2 Absätzen", checked.plan.warning)
+        self.assertIn("nicht alles geprüft", checked.meta)
+
+    def test_without_any_answer_it_is_an_error(self) -> None:
+        self.stub.modes = {"ein fehlr": "drop"}
+        with self.assertRaises(ProofreadClientError) as caught:
+            self.check("ein fehlr\n\nzwei")
+        self.assertEqual(caught.exception.kind, "bad-answer")
+
+    def test_the_next_server_continues(self) -> None:
+        other = EchoServer()
+        self.addCleanup(other.close)
+        self.stub.modes = {"zwei fehlr": "drop"}
+        config = ProofreadConfig(endpoints=[self.stub.endpoint(), replace(other.endpoint(), name="other")])
+        with mock.patch.object(client, "check_endpoint_health", return_value=(True, "ok")):
+            done = proofread_with_fallback("ein fehlr\n\nzwei fehlr", config)
+        self.assertEqual((done.text, done.warning, done.endpoint_name), ("ein Fehler\n\nzwei Fehler", "", "other"))
+        self.assertEqual(other.texts, ["zwei fehlr"])
+
+    def test_rejected_parameters_are_learned_once(self) -> None:
+        self.stub.rejects = ("reasoning_effort",)
+        self.check("eins\n\nzwei\n\ndrei")
+        self.assertEqual(self.stub.texts, ["eins", "eins", "zwei", "drei"])
+
+    def test_progress_covers_the_whole_text(self) -> None:
+        seen = []
+        text = "ein fehlr\n\nund noch zwei\n\nende"
+        done = self.check(text, on_progress=seen.append)
+        fractions = [p.fraction for p in seen if p.phase == "writing"]
+        self.assertEqual(fractions, sorted(fractions))
+        self.assertAlmostEqual(fractions[-1], 1.0)
+        self.assertNotIn("reading", [p.phase for p in seen[2:]])
+        self.assertTrue(all(done.text.startswith(p.text) for p in seen))
+        self.assertEqual(seen[-1].text, done.text)
+
+    def test_cancel_is_never_a_partial_result(self) -> None:
+        token = CancelToken()
+
+        def stop(progress: client.Progress) -> None:
+            if progress.text.startswith("ein Fehler\n\nzwei"):
+                token.cancel()
+
+        with self.assertRaises(RequestCancelled):
+            self.check("ein fehlr\n\nzwei fehlr\n\ndrei", cancel=token, on_progress=stop)
+
+
+class HealthProbeTests(unittest.TestCase):
+    def test_a_dead_server_costs_no_more_than_its_own_timeout(self) -> None:
+        stub = StubServer()
+        self.addCleanup(stub.close)
+        names = [f"dead-{i}" for i in range(4)]
+        config = ProofreadConfig(endpoints=[replace(stub.endpoint(), name=name) for name in (*names, "ok")])
+
+        def probe(ep: EndpointConfig) -> tuple[bool, str]:
+            time.sleep(0.3 if ep.name in names else 0)
+            return ep.name == "ok", ""
+
+        with mock.patch.object(client, "check_endpoint_health", probe):
+            started = time.monotonic()
+            self.assertEqual(proofread_with_fallback("hallo welt", config).endpoint_name, "ok")
+            self.assertLess(time.monotonic() - started, 0.9)
+            # The first one that works is used without waiting for the others.
+            config = ProofreadConfig(endpoints=config.endpoints[::-1])
+            started = time.monotonic()
+            self.assertEqual(proofread_with_fallback("hallo welt", config).endpoint_name, "ok")
+            self.assertLess(time.monotonic() - started, 0.25)
+
+
+class StreamingPlanTests(unittest.TestCase):
+    def test_only_finished_sentences_change(self) -> None:
+        original = "hallo zusammen, das release laeuft nich. kannst du das pruefen ? danke dir"
+        answer = "Hallo zusammen, das Release läuft nicht. Kannst du das prüfen? Danke dir."
+        results = []
+        for end in range(len(answer) + 1):
+            plan = build_streaming_plan(original, answer[:end])
+            if plan is not None:
+                self.assertEqual(plan.original, original)
+                self.assertEqual([h for h in plan.hunks if h.orig_text.strip() and not h.new_text], [])
+                if plan.apply() not in results:
+                    results.append(plan.apply())
+        self.assertEqual(
+            results,
+            [
+                "Hallo zusammen, das Release läuft nicht. kannst du das pruefen ? danke dir",
+                "Hallo zusammen, das Release läuft nicht. Kannst du das prüfen? danke dir",
+            ],
+        )
+
+    def test_nothing_to_show_yet(self) -> None:
+        for original, streamed in (
+            ("hallo welt. ende", ""),
+            ("hallo welt. ende", "Hallo Welt."),  # the space behind it is still missing
+            ("version 3.5 ist da", "Version 3."),
+            ("das ist kaputt", "Hier ist der korrigierte Text:\n"),
+            ("", "Hallo. "),
+        ):
+            with self.subTest(streamed):
+                self.assertIsNone(build_streaming_plan(original, streamed))
+
+    def test_repeated_sentences_are_matched_from_the_start(self) -> None:
+        plan = build_streaming_plan("das geht nich. " * 5, "Das geht nicht. Das geht nicht. Das")
+        self.assertEqual(plan.apply(), "Das geht nicht. " * 2 + "das geht nich. " * 3)
+
+    def test_paragraphs_code_and_wrapped_answers(self) -> None:
+        original = "ein fehlr.\n\n```\nfehlr. x\nfehlr\n```\n\nnoch ein fehlr. ende"
+        self.assertEqual(
+            build_streaming_plan(original, original.replace("ein fehlr", "Ein Fehler")[:-4]).apply(),
+            original.replace("ein fehlr", "Ein Fehler"),
+        )
+        # Half a code block is not recognized as code, so the plan ends before it.
+        plan = build_streaming_plan(original, "Ein Fehler.\n\n```\nFehler. x")
+        self.assertEqual(plan.apply(), original.replace("ein fehlr", "Ein Fehler", 1))
+        self.assertEqual(build_streaming_plan("hallo welt. ende", "```\nHallo Welt. E").apply(), "Hallo Welt. ende")
+
+
 class StoppedServerTests(unittest.TestCase):
     """What the module's status files tell the user when nothing answers."""
 
@@ -264,6 +513,21 @@ class StoppedServerTests(unittest.TestCase):
         (self.dir / "backend").write_text("cpu-fallback\n", encoding="utf-8")
         result = client.CompletionResult("x", "local", "gemma-4-e2b", backend_note=client.backend_note(self.endpoint))
         self.assertEqual(format_meta(result, 1.24), "Gemma 4 E2B · 1,2 s · CPU statt GPU")
+
+    def test_an_unused_gpu_is_mentioned(self) -> None:
+        for backend, devices, nvidia, note in (
+            ("cpu", ["/dev/dri/renderD128"], False, "vulkan"), ("cpu", [], True, "vulkan"),
+            ("cpu", [], False, ""), ("vulkan", ["/dev/dri/renderD128"], True, ""),
+        ):
+            (self.dir / "backend").write_text(f"{backend}\n", encoding="utf-8")
+            with (
+                self.subTest(backend=backend, devices=devices, nvidia=nvidia),
+                mock.patch.object(client.glob, "glob", return_value=devices),
+                mock.patch.object(client.os.path, "exists", return_value=nvidia),
+            ):
+                shown = client.backend_note(self.endpoint)
+                self.assertIn(note, shown)
+                self.assertEqual(bool(shown), bool(note))
 
     def test_model_names_are_readable(self) -> None:
         for model, shown in (

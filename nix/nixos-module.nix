@@ -179,7 +179,38 @@ in {
       default = 4096;
       description = ''
         Context size in tokens, for the instruction, the text and its correction
-        together. More needs more memory.
+        together. More needs more memory. On a GPU, each of the `parallel` requests
+        gets this much.
+      '';
+    };
+
+    parallel = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 1;
+      description = ''
+        How many requests a GPU works on at the same time, by default 4. Each one needs
+        memory for its context. The CPU always does one after the other.
+      '';
+    };
+
+    specNgramN = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 3;
+      description = ''
+        Speculative decoding: how many tokens must repeat before the server guesses from
+        your text how the correction goes on. By default 1.
+      '';
+    };
+
+    specNgramM = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 16;
+      description = ''
+        Speculative decoding: how many tokens the server guesses at once, by default 3 on
+        the CPU and 8 on a GPU.
       '';
     };
 
@@ -346,6 +377,9 @@ in {
         LLM_PORT = toString cfg.port;
         LLM_CONTEXT = toString cfg.contextSize;
         LLM_THREADS = lib.mkIf (cfg.threads != null) (toString cfg.threads);
+        PROOFREAD_PARALLEL = lib.mkIf (cfg.parallel != null) (toString cfg.parallel);
+        PROOFREAD_SPEC_NGRAM_N = lib.mkIf (cfg.specNgramN != null) (toString cfg.specNgramN);
+        PROOFREAD_SPEC_NGRAM_M = lib.mkIf (cfg.specNgramM != null) (toString cfg.specNgramM);
         LLM_VULKAN_WAIT_SECONDS = toString cfg.vulkanWaitSeconds;
         LLM_HEALTHY_AFTER_SECONDS = toString cfg.healthyAfterSeconds;
         # Compiled shaders and kernels

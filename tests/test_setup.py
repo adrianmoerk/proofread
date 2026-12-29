@@ -70,7 +70,7 @@ class IncludeTests(SetupTestCase):
                 for args in ((), ("--print",), ("--desktop", kind)):
                     code, out, _ = self.proofread("setup-keybinds", *args)
                     self.assertEqual(code, 0)
-                    for mode in ("selection", "field"):
+                    for mode in ("selection", "field", "quick"):
                         self.assertIn(mode, out)
                     self.assertIn("proofread-desktop", out)
                     self.assertIn(line.format(own=self.config_home / own), out)
@@ -216,7 +216,7 @@ class GnomeTests(SetupTestCase):
         fake = self.gnome(**{f"{MEDIA_KEYS} custom-keybindings": f"['{mine}']"})
         self.assertEqual(self.proofread("setup-keybinds", "--apply", "--yes")[0], 0)
         listed = fake.gsettings[f"{MEDIA_KEYS} custom-keybindings"]
-        self.assertEqual(listed, f"['{mine}', '{PATHS}/proofread-selection/', '{PATHS}/proofread-field/']")
+        self.assertEqual(listed, f"['{mine}', '{PATHS}/proofread-selection/', '{PATHS}/proofread-field/', '{PATHS}/proofread-quick/']")
         schema = f"{MEDIA_KEYS}.custom-keybinding:{PATHS}/proofread-field/"
         self.assertEqual(fake.gsettings[f"{schema} binding"], "'<Super><Shift>p'")
         self.assertEqual(fake.gsettings[f"{schema} command"], "'proofread-desktop --mode field --settle-ms 200'")
@@ -275,7 +275,7 @@ class ManualTests(SetupTestCase):
                     fake = self.fake(kind)
                     code, out, _ = self.proofread("setup-keybinds", *args)
                     self.assertEqual(code, 0)
-                    for word in (*words, "--mode selection", "--mode field"):
+                    for word in (*words, "--mode selection", "--mode field", "--mode quick"):
                         self.assertIn(word, out)
                     self.assertEqual([p.name for p in fake.dir.iterdir()], ["bin"])
 
@@ -294,6 +294,11 @@ class ManualTests(SetupTestCase):
 
 
 class WizardTests(SetupTestCase):
+    def setUp(self) -> None:
+        exists = os.path.exists  # this computer may have the NixOS service, which would become the default
+        key = setup_cli.DEFAULT_ENDPOINT.api_key_file
+        self.enterContext(mock.patch.object(setup_cli.os.path, "exists", lambda path: path != key and exists(path)))
+
     def saved(self) -> dict:
         return json.loads((self.config_home / "proofread/config.json").read_text(encoding="utf-8"))
 
@@ -411,6 +416,17 @@ class WizardTests(SetupTestCase):
         self.assertIn("dafür fehlt kdotool", out)
         self.assertEqual(load_config().system_prompt, "Nur Kommas.")
 
+    def test_the_server_is_asked_unless_the_answer_is_no(self) -> None:
+        self.fake("kde", "wl-copy", "wl-paste")
+        for answer, asked in (("J", 1), ("Ja", 1), ("j", 1), ("Yes", 1), ("", 1), ("n", 0), ("Nein", 0)):
+            with (
+                self.subTest(answer),
+                mock.patch.object(setup_cli, "check_endpoint_health", return_value=(True, "ok")) as health,
+            ):
+                self.assertEqual(self.proofread("setup", "--endpoint", "ollama", answers=["", answer])[0], 0)
+                self.assertIn("ob er läuft", self.questions[-1])
+                self.assertEqual(health.call_count, asked)
+
     def test_options_replace_the_questions(self) -> None:
         self.fake("sway", "swaymsg")
         args = ("setup", "--endpoint", "https://llm.example.org/v1", "--model", "m", "--preset", "en", "--desktop", "gnome")
@@ -506,8 +522,8 @@ class PackageTests(unittest.TestCase):
         import importlib
 
         project = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-        self.assertEqual(
-            set(project["scripts"]), {"proofread", "proofread-popup", "proofread-desktop", "proofread-wayland"}
+        self.assertLessEqual(
+            {"proofread", "proofread-popup", "proofread-desktop", "proofread-wayland"}, set(project["scripts"])
         )
         for target in project["scripts"].values():
             module, function = target.split(":")

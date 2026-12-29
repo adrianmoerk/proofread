@@ -269,7 +269,10 @@ def run_setup(args: argparse.Namespace) -> int:
     else:
         print(tool_report(name))
         target = args.desktop if args.desktop not in (None, "auto") else keybinds.find_target(os.environ)
-        print("\nTastenkürzel: Super+P für markierten Text, Super+Shift+P für das ganze Eingabefeld\n")
+        print(
+            "\nTastenkürzel: Super+P für markierten Text, Super+Shift+P für das ganze Eingabefeld,\n"
+            "Super+Alt+P korrigiert markierten Text sofort\n"
+        )
         if args.apply or (target != "kde" and dialog.confirm("Jetzt einrichten?")):
             keybinds.apply(target, dialog.confirm)
         else:
@@ -278,7 +281,7 @@ def run_setup(args: argparse.Namespace) -> int:
     for warning in config.warnings:
         print(f"Hinweis: {warning}")
     server = config.endpoints[0]
-    if args.check or (dialog.interactive and dialog.ask("\nServer kurz fragen, ob er läuft? (j/n)", "j")[:1] in "jy"):
+    if args.check or (dialog.interactive and dialog.ask("\nServer kurz fragen, ob er läuft? (j/n)", "j")[:1].lower() in "jy"):
         ok, detail = check_endpoint_health(server)
         print(f"Server {server.base_url}: {'läuft' if ok else 'antwortet nicht richtig'} ({detail})")
         if server.base_url == OLLAMA_URL and (not ok or detail != "ok"):
@@ -322,7 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
     k = commands.add_parser(
         "setup-keybinds",
         help="nur die Tastenkürzel",
-        description="Zeigt, wie Super+P und Super+Shift+P auf diesem Desktop belegt werden. --apply trägt sie ein: "
+        description="Zeigt, wie Super+P, Super+Shift+P und Super+Alt+P auf diesem Desktop belegt werden. --apply trägt sie ein: "
         "in eine eigene Datei, und erst nach Rückfrage als Zeile in die Konfiguration des Desktops.",
     )
     k.add_argument("--desktop", choices=("auto", *keybinds.TARGETS), default="auto")

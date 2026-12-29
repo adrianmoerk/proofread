@@ -12,7 +12,7 @@ from .run import succeeds, which
 
 _PAUSE_MS = 35  # between two shortcuts, so that "select all" is done before "copy"
 # Key positions from linux/input-event-codes.h, for ydotool.
-_KEY_CODES = {"ctrl": 29, "shift": 42, "a": 30, "c": 46, "v": 47, "Insert": 110}
+_KEY_CODES = {"ctrl": 29, "shift": 42, "a": 30, "c": 46, "v": 47, "Right": 106, "Insert": 110}
 
 
 class Typer:

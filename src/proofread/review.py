@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
+import os
 import re
 import threading
 import time
@@ -10,7 +12,8 @@ from typing import Callable
 
 from .client import CancelToken, CompletionResult, Progress, proofread_with_fallback
 from .config import ProofreadConfig
-from .diff_guard import ProofreadPlan, build_plan
+from .dictionary import filter_plan_with_dictionary, load_personal_dictionary
+from .diff_guard import ProofreadPlan, build_plan, damerau_levenshtein, find_protected_spans, fold_german
 
 
 @dataclass(frozen=True)
@@ -37,16 +40,119 @@ def format_meta(completion: CompletionResult, seconds: float) -> str:
     parts = [format_model(completion.model), f"{seconds:.1f} s".replace(".", ",")]
     if completion.backend_note:
         parts.append(completion.backend_note)
+    if completion.warning:  # also visible when nothing was found in the other paragraphs
+        parts.append("nicht alles geprüft")
     return " · ".join(parts)
 
 
-def check_loader(text: str, cfg: ProofreadConfig) -> Loader:
+def plan_for(
+    text: str, completion: CompletionResult, *, dictionary: str | os.PathLike[str] | None = None
+) -> ProofreadPlan:
+    """What to change in `text`, without the words from the personal dictionary.
+
+    `dictionary` is its file, if it isn't the one next to config.json.
+    """
+    plan = build_plan(text, completion.text)
+    if completion.warning:  # shown above the changes
+        plan = replace(plan, warning="\n".join(filter(None, (completion.warning, plan.warning))))
+    return filter_plan_with_dictionary(plan, load_personal_dictionary(dictionary))
+
+
+def check_loader(
+    text: str, cfg: ProofreadConfig, *, dictionary: str | os.PathLike[str] | None = None
+) -> Loader:
     def load(cancel: CancelToken, on_progress: Callable[[Progress], None]) -> Checked:
         started = time.monotonic()
         completion = proofread_with_fallback(text, cfg, cancel=cancel, on_progress=on_progress)
-        return Checked(build_plan(text, completion.text), format_meta(completion, time.monotonic() - started))
+        plan = plan_for(text, completion, dictionary=dictionary)
+        return Checked(plan, format_meta(completion, time.monotonic() - started))
 
     return load
+
+
+# The end of a sentence or line. The space behind it must be there already: "3." may
+# still become "3.5".
+_SENTENCE_END = re.compile(r"[.!?…:][\"'“”‘’»«)\]*_]*(?=\s)|\S(?=[ \t]*\n)")
+_CHUNK = re.compile(r"\S+")
+_MARKS = ".,;:!?…\"'„“”‚‘’»«()[]*_"
+
+
+def _word_key(chunk: str) -> str:
+    return fold_german(chunk.strip(_MARKS)) or chunk
+
+
+@lru_cache(maxsize=8192)
+def _word_cost(a: str, b: str) -> float:
+    """0 for the same word, 1 for another one, less than 0.5 for a likely typo."""
+    if a == b:
+        return 0.0
+    limit = max(1, min(len(a), len(b)) // 3)
+    if min(len(a), len(b)) < 3 or abs(len(a) - len(b)) > limit or damerau_levenshtein(a, b) > limit:
+        return 1.0
+    return 0.4
+
+
+def _prefix_ends(written: list[str], original: list[str]) -> list[tuple[int, float]]:
+    """For each number of written words: how many original words they stand for, and the cost.
+
+    0 means that the last written word has no counterpart, so the text can't be cut there.
+    """
+    band = 12 + len(written) // 20  # words that the model may have added or dropped
+    infinite = float("inf")
+    previous = [float(j) if j <= band else infinite for j in range(len(original) + 1)]
+    ends = [(0, 0.0)]
+    for i, word in enumerate(written, 1):
+        row = [infinite] * (len(original) + 1)
+        if i <= band:
+            row[0] = float(i)
+        best, best_cost = 0, infinite
+        for j in range(max(1, i - band), min(len(original), i + band) + 1):
+            same = _word_cost(word, original[j - 1])
+            paired = previous[j - 1] + same
+            row[j] = min(paired, previous[j] + 1, row[j - 1] + 1)
+            if row[j] < best_cost:
+                best, best_cost = (j if same < 0.5 and paired == row[j] else 0), row[j]
+        ends.append((best, best_cost))
+        previous = row
+    return ends
+
+
+def build_streaming_plan(
+    original: str, streamed_text: str, *, dictionary: str | os.PathLike[str] | None = None
+) -> ProofreadPlan | None:
+    """Review the finished sentences of an answer that is still being written.
+
+    The rest of `original` stays as it is, so nothing looks deleted only because the model
+    hasn't reached it. None: there is no finished sentence yet that fits the original.
+    """
+    original = original.replace("\r\n", "\n")
+    streamed = streamed_text.replace("\r\n", "\n").lstrip()
+    if streamed.startswith("```") and "```" not in original:  # the model wrapped its answer
+        streamed = streamed.partition("\n")[2]
+    written = list(_CHUNK.finditer(streamed))
+    source = list(_CHUNK.finditer(original))
+    sentence_ends = {match.end() for match in _SENTENCE_END.finditer(streamed)}
+    if not sentence_ends or not source:
+        return None
+
+    protected = find_protected_spans(original)
+    ends = _prefix_ends([_word_key(m[0]) for m in written], [_word_key(m[0]) for m in source])
+    for count in range(len(written), 0, -1):
+        cut = written[count - 1].end()
+        matched, cost = ends[count]
+        if cut not in sentence_ends or not matched or cost / count > 0.4:
+            continue
+        # "das ?" became "das?": the mark on its own is a part of this sentence.
+        while matched < len(source) and not source[matched][0].strip(".,;:!?…"):
+            matched += 1
+        end = source[matched - 1].end()
+        if any(start < end < stop for start, stop, _ in protected):
+            continue  # half a code block would not count as code
+        # Compare only this part: with repeated sentences, the rest could be matched wrongly.
+        plan = build_plan(original[:end], streamed[:cut])
+        plan = filter_plan_with_dictionary(plan, load_personal_dictionary(dictionary))
+        return replace(plan, original=original, model_output=plan.model_output + original[end:])
+    return None
 
 
 class LoadTask:

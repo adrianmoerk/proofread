@@ -37,12 +37,13 @@ NixOS module on `http://127.0.0.1:18475/v1`.
 | `prompt_preset` | `"de-en"` | `"de-en"`: German with English technical terms, `"de"`: German, `"en"`: English, `"custom"`: your own instruction |
 | `system_prompt` | – | the instruction for `"custom"` |
 | `system_prompt_file` | – | a text file with the instruction, if `system_prompt` is empty |
+| `ui_language` | `"auto"` | language of the popup: `"de"`, `"en"`, or `"auto"` for the one of your system, see [below](#language-of-the-popup) |
 | `desktop` | `"auto"` | `"niri"`, `"hyprland"`, `"sway"`, `"kde"`, `"gnome"` or `"x11"`, if the detection is wrong |
 | `paste_mode` | `"auto"` | how the corrected text gets back, see [below](#replacing-or-copying) |
 | `blocked_apps` | `[]` | more apps to leave alone, as parts of their window class. Common password managers are always blocked. |
 | `max_input_chars` | `3500` | longer texts are refused |
 | `request_timeout_s` | `30` | upper limit for every endpoint's `timeout_s` |
-| `paste_delay_ms` | `120` | wait before pasting. Raise it if the text sometimes doesn't arrive. |
+| `paste_delay_ms` | `120` | wait before pasting. With the default, it is only 40 ms where `proofread` can see that the window has the focus. Any other value counts everywhere, but at least 40. Raise it if the text sometimes doesn't arrive. |
 | `clipboard_restore_delay_ms` | `250` | wait after pasting, before the old clipboard content comes back. Raise it if the old content is pasted instead of the correction. |
 
 An empty value or `null` means the default. Unknown keys are ignored.
@@ -69,7 +70,41 @@ instruction in its cache, so only the first request after a server start has to 
 Changes in wording stay switched off in the popup whatever the instruction says, because
 that check doesn't depend on the model.
 
-The presets only change what the model is told. The popup itself is in German.
+The presets only change what the model is told. The language of the popup is a setting of
+its own.
+
+### Language of the popup
+
+```json
+{
+  "ui_language": "en"
+}
+```
+
+`"auto"` takes the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that is set. If that is neither
+German nor English, the popup is in German. The setting has nothing to do with the language of
+your texts, which is `prompt_preset`. The notifications, and what the programs print in a
+terminal, are always in German.
+
+## Your own words
+
+`proofread` leaves the words in your personal dictionary alone:
+
+```
+$XDG_CONFIG_HOME/proofread/dictionary.txt    (usually ~/.config/proofread/dictionary.txt)
+```
+
+Press `i` in the popup to add the original word of the selected change, or edit the file. It
+has one word per line, and lines that start with `#` are comments:
+
+```
+# Names
+Meier
+foobr
+```
+
+Upper and lower case don't matter: `foobr` also covers `Foobr`. Each form of a word needs a line
+of its own. The file stays on your computer, and the model isn't told about it.
 
 ## Servers
 
@@ -183,7 +218,8 @@ Ollama. If a server rejects them, it asks again without them.
 
 ## Environment variables
 
-They replace the servers from the file. All other settings stay.
+`PROOFREAD_BASE_URL` and those that belong to it replace the servers from the file. All other
+settings stay.
 
 | Variable | Meaning |
 | --- | --- |
@@ -194,6 +230,7 @@ They replace the servers from the file. All other settings stay.
 | `PROOFREAD_DISABLE_THINKING` | `0` lets the model think first |
 | `PROOFREAD_OFF_FILE`, `PROOFREAD_WEIGHTS_FILE`, `PROOFREAD_BACKEND_FILE` | like `off_file`, `weights_file` and `backend_file`. The service sets them for its `proofread --warm-up`. |
 | `PROOFREAD_CONFIG` | path of `config.json` |
+| `PROOFREAD_NO_DAEMON` | `1`: don't use a running `proofread-daemon` |
 | `GSK_RENDERER` | how GTK draws the popup (default `cairo`, which leaves the GPU to the model) |
 
 For the zsh widget, `PROOFREAD_POPUP` can name another command than `proofread-popup`.
@@ -205,5 +242,12 @@ For the zsh widget, `PROOFREAD_POPUP` can name another command than `proofread-p
 | `proofread [TEXT]` | the arguments or stdin | the text with all safe changes | `0` done, `1` error, `2` too long |
 | `proofread-popup` | stdin | the text you accepted | `0` changed, `3` unchanged or cancelled, `1` error (the reason is on stderr) |
 | `proofread-desktop` | the active window | the active window or the clipboard | `0` done or refused for safety, `1` error (shown as a notification) |
+| `proofread-daemon` | requests on a socket that only you can open | the answers | `0` stopped, `1` error, such as when it runs already |
 
 `proofread-wayland` is another name for `proofread-desktop`.
+
+`proofread-desktop --mode` takes `selection`, `field`, `clipboard` or `quick`, see
+[desktops.md](desktops.md#quick-apply). `proofread-daemon --status` says whether the daemon runs, with
+exit code `0` or `1`, and `--stop` ends it. Its socket is `$XDG_RUNTIME_DIR/proofread-daemon.sock`.
+`proofread-desktop` and `proofread` use the daemon if it runs, and otherwise do the work
+themselves. `proofread-popup`, and so zsh and `:Proofread`, never uses it.

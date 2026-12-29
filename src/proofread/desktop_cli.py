@@ -2,6 +2,9 @@
 
 Where keys can't be pressed for the user, or where that wouldn't be safe, the corrected
 text goes to the clipboard and the popup says so. docs/desktops.md explains the modes.
+
+--mode quick only opens the popup if there is something to decide. Otherwise it replaces the
+text by itself, and never takes the focus.
 """
 
 from __future__ import annotations
@@ -16,17 +19,26 @@ import time
 from typing import Callable, TextIO
 import uuid
 
-from .config import ConfigError, ProofreadConfig, load_config
+from .client import CancelToken, Progress
+from .config import ConfigError, ProofreadConfig, config_path, load_config
+from .daemon import TRIGGER_MODES, send_daemon_request
 from .desktop import Desktop, DesktopError, detect, open_desktop, open_windows
+from .desktop.clipboard import Clipboard, Snapshot
 from .desktop.keys import Typer
 from .desktop.run import notify
 from .desktop.windows import Window
-from .popup import preload_gtk, run_gtk_popup
-from .review import check_loader
+from .diff_guard import ProofreadPlan
+from .messages import error_text
+from .popup import preload_gtk, preset_loaders, run_gtk_popup
+from .review import Checked, Loader, check_loader
 
 # Loading GTK takes roughly this long; do it while waiting for the modifier keys.
 _PRELOAD_MIN_SETTLE_MS = 150
-_MODES = ("selection", "field", "clipboard")
+_MODES = ("selection", "field", "clipboard", "quick")
+_COPY_TIMEOUT_MS = 520
+# The default of paste_delay_ms also covers a focus that is still moving. Once the window is
+# known to have it, this is enough. Any other value is what the user wants.
+_MIN_PASTE_DELAY_S = 0.04
 
 
 @dataclass(frozen=True)
@@ -60,6 +72,57 @@ def _copy_shortcut(win: Window) -> str:
     return "ctrl+c" if win.app_id else "ctrl+Insert"
 
 
+def _shortcuts(win: Window, mode: str) -> list[str]:
+    return (["ctrl+a"] if mode == "field" else []) + [_copy_shortcut(win)]
+
+
+def _is_elsewhere(desktop: Desktop, win: Window) -> bool:
+    """Whether another window is active now. Where nobody can tell, it's assumed not to."""
+    return win.id is not None and desktop.windows.active_id() != win.id
+
+
+def _copy_by_keys(
+    desktop: Desktop, win: Window, mode: str, typer: Typer, *, timeout_ms: int = _COPY_TIMEOUT_MS
+) -> tuple[str, str]:
+    """Let the window copy its text. Returns (text, why there is none).
+
+    The reason is empty if the focus moved. Afterwards the clipboard has to be restored.
+    """
+    clipboard = desktop.clipboard
+    marker = f"__PROOFREAD_SENTINEL_{uuid.uuid4().hex}__"
+    if not clipboard.set_marker(marker):
+        # What is in the clipboard now could be mistaken for the text of the window.
+        return "", "Die Zwischenablage ließ sich nicht benutzen."
+    shortcuts = _shortcuts(win, mode)
+    pressed = typer.press(*shortcuts)
+
+    # If the user was still releasing Super, press once more, but only while the original
+    # window has the focus and enough time remains.
+    retry_after = time.monotonic() + 0.22
+    retried = False
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while pressed and time.monotonic() < deadline:
+        current = clipboard.text()
+        if current and current != marker:
+            return current, ""
+        now = time.monotonic()
+        if not retried and retry_after <= now < deadline - 0.08:
+            if _is_elsewhere(desktop, win):
+                return "", ""
+            typer.press(*shortcuts)
+            retried = True
+        time.sleep(0.025)
+    if _is_elsewhere(desktop, win):
+        return "", ""
+    return "", (
+        "Das Programm hat auf Strg+C nicht reagiert." if pressed else f"{typer.tool} konnte keine Tasten drücken."
+    )
+
+
+def _is_same(text: str, other: str) -> bool:
+    return text.replace("\r\n", "\n") == other.replace("\r\n", "\n")
+
+
 def capture_text(
     desktop: Desktop,
     win: Window,
@@ -67,7 +130,7 @@ def capture_text(
     typer: Typer | None,
     *,
     settle_ms: int = 100,
-    poll_timeout_ms: int = 520,
+    poll_timeout_ms: int = _COPY_TIMEOUT_MS,
     while_settling: Callable[[], None] | None = None,
 ) -> Captured:
     """Get the text the user means. `while_settling` runs during a long enough settle time."""
@@ -86,40 +149,24 @@ def capture_text(
             while_settling()
         time.sleep(max(0.0, settled - time.monotonic()))
 
-    def moved() -> bool:
-        return win.id is not None and desktop.windows.active_id() != win.id
-
-    if moved():
+    if _is_elsewhere(desktop, win):
         return Captured("", replace=True)
 
-    marker = f"__PROOFREAD_SENTINEL_{uuid.uuid4().hex}__"
-    clipboard.set_text(marker)
-    shortcuts = (["ctrl+a"] if mode == "field" else []) + [_copy_shortcut(win)]
-    pressed = typer.press(*shortcuts)
-
-    # If the user was still releasing Super, press once more, but only while the original
-    # window has the focus and enough time remains.
-    retry_after = time.monotonic() + 0.22
-    retried = False
-    deadline = time.monotonic() + poll_timeout_ms / 1000.0
-    while pressed and time.monotonic() < deadline:
-        current = clipboard.text()
-        if current and current != marker:
-            # What the mouse selects in a terminal is output, or it was typed already.
-            # Pasting would only add it once more at the cursor.
-            return Captured(current, replace=not win.is_terminal, touched=True)
-        now = time.monotonic()
-        if not retried and retry_after <= now < deadline - 0.08:
-            if moved():
-                return Captured("", replace=True, touched=True)
-            typer.press(*shortcuts)
-            retried = True
-        time.sleep(0.025)
-
-    # The app ignored the shortcut, or the keys never arrived: use what is highlighted.
-    if moved():
+    text, why_not = _copy_by_keys(desktop, win, mode, typer, timeout_ms=poll_timeout_ms)
+    if text:
+        if mode != "field" and not win.is_terminal and text.endswith("\n"):
+            # With nothing highlighted, VS Code and others copy the whole line. Pasting
+            # would then add the line once more instead of replacing it.
+            highlighted = clipboard.highlighted()
+            if highlighted is not None and not _is_same(highlighted, text):
+                why_not = "Wahrscheinlich war nichts markiert, und das Programm hat die ganze Zeile kopiert."
+                return Captured(text, replace=False, touched=True, why_not=why_not)
+        # What the mouse selects in a terminal is output, or it was typed already.
+        # Pasting would only add it once more at the cursor.
+        return Captured(text, replace=not win.is_terminal, touched=True)
+    if not why_not:
         return Captured("", replace=True, touched=True)
-    why_not = "Das Programm hat auf Strg+C nicht reagiert." if pressed else f"{typer.tool} konnte keine Tasten drücken."
+    # The app ignored the shortcut, or the keys never arrived: use what is highlighted.
     return Captured(clipboard.text(primary=True), replace=False, touched=True, why_not=why_not)
 
 
@@ -171,7 +218,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=_MODES,
         default="selection",
-        help="selection: markierter Text; field: ganzes Eingabefeld; clipboard: Zwischenablage.",
+        help="selection: markierter Text; field: ganzes Eingabefeld; clipboard: Zwischenablage; "
+        "quick: markierter Text, sichere Korrekturen sofort und ohne Popup.",
     )
     p.add_argument(
         "--settle-ms",
@@ -220,19 +268,222 @@ def _copy_result(desktop: Desktop, win: Window, text: str, *, title: str = "Text
     return 0
 
 
-def _wait_for_focus(desktop: Desktop, win: Window, paste_delay_s: float) -> bool:
+def _restore_focus(desktop: Desktop, win: Window, paste_delay_s: float) -> bool:
     """Give the focus back to the original window and make sure that it got it."""
-    desktop.windows.focus(win.id)
     deadline = time.monotonic() + max(desktop.windows.focus_timeout_s, paste_delay_s + 0.25)
-    while time.monotonic() < deadline:
-        time.sleep(0.035)
+    while True:
         if desktop.windows.active_id() == win.id:
             return True
+        if time.monotonic() >= deadline:
+            return False
         desktop.windows.focus(win.id)
-    return False
+        time.sleep(0.02)
+
+
+class _ClipboardGuard:
+    """Restores the clipboard at the end while `armed`: not if the correction has to stay there."""
+
+    def __init__(self, clipboard: Clipboard, snapshot: Snapshot) -> None:
+        self._clipboard = clipboard
+        self.snapshot = snapshot
+        self.armed = False
+
+    def __enter__(self) -> _ClipboardGuard:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.armed:
+            self.restore()
+
+    def restore(self) -> None:
+        self.armed = False
+        self._clipboard.restore(self.snapshot)
+
+    def refresh(self) -> bool:
+        """The user may have copied something since the start. Whether that can be restored."""
+        self.snapshot = self._clipboard.backup()
+        return self.snapshot.ok and not self.snapshot.sensitive
+
+
+@dataclass(frozen=True)
+class _Job:
+    """One check, from the moment the text is there."""
+
+    cfg: ProofreadConfig
+    desktop: Desktop
+    win: Window
+    typer: Typer | None
+    mode: str  # selection, field or clipboard
+    captured: Captured
+    guard: _ClipboardGuard
+    why_not: str  # why the text can't be replaced
+
+    def is_back(self, *, kept_focus: bool) -> bool:
+        """After the popup closed: whether the original window has the focus again."""
+        if self.win.id is not None:
+            return _restore_focus(self.desktop, self.win, self.cfg.paste_delay_ms / 1000.0)
+        # Nobody can say which window is active. If the popup had the focus all the time,
+        # closing it gives the focus back to where the text came from.
+        if not kept_focus or self.desktop.windows.can_identify:
+            return False
+        time.sleep(0.25)
+        return True
+
+    def paste_delay_s(self) -> float:
+        """How long the app gets to notice the new clipboard content before Ctrl+V."""
+        delay_ms = self.cfg.paste_delay_ms
+        if self.win.id is not None and delay_ms == ProofreadConfig.paste_delay_ms:
+            return _MIN_PASTE_DELAY_S
+        return max(_MIN_PASTE_DELAY_S, delay_ms / 1000.0)
+
+    def deselect(self) -> None:
+        """Ctrl+A left the whole field highlighted, and the next key would replace all of it.
+        Only call this while the original window has the focus."""
+        if self.mode == "field" and self.typer is not None and self.captured.touched:
+            self.typer.press("Right")
+
+    def put_back(self, text: str, *, back: bool, recheck: bool, done: str = "") -> int:
+        """Replace the original with `text`, or only copy it if that isn't safe.
+
+        `back`: the original window has the focus. `recheck`: something else could be
+        highlighted there by now, such as in another tab, so look before pasting.
+        `done`: what to say afterwards.
+        """
+        desktop, win, typer, guard = self.desktop, self.win, self.typer, self.guard
+        assert typer is not None
+        verified = win.id is not None
+
+        # The clipboard must hold the correction when something goes wrong.
+        def only_copy(title: str, body: str) -> int:
+            guard.armed = False
+            return _copy_result(desktop, win, text, title=title, body=body)
+
+        elsewhere = ("Fokus gewechselt, Korrektur kopiert", "Das Fenster ist nicht mehr aktiv. Mit Strg+V einfügen.")
+        if not back:
+            return only_copy(*elsewhere)
+        if recheck:
+            changed = ("Text gewechselt, Korrektur kopiert", "Dort steht jetzt etwas anderes. Mit Strg+V einfügen.")
+            if not guard.refresh():
+                return only_copy(*changed)
+            guard.armed = True
+            now, _why = _copy_by_keys(desktop, win, self.mode, typer)
+            if _is_elsewhere(desktop, win):
+                return only_copy(*elsewhere)
+            if not _is_same(now, self.captured.text):
+                self.deselect()
+                return only_copy(*changed)
+
+        guard.armed = verified
+        if not desktop.clipboard.set_text(text):
+            return only_copy("Text kopiert", "Bitte mit Strg+V einfügen.")
+        time.sleep(self.paste_delay_s())
+        if _is_elsewhere(desktop, win):
+            return only_copy(*elsewhere)
+        pressed = True
+        if self.mode == "field":
+            pressed = typer.press("ctrl+a")
+            time.sleep(0.035)
+            if _is_elsewhere(desktop, win):
+                return only_copy(*elsewhere)
+        if not (pressed and typer.press("ctrl+v")):
+            return only_copy("Text kopiert", f"{typer.tool} konnte ihn nicht einfügen. Bitte Strg+V drücken.")
+        if not verified:
+            # It may have gone wrong unnoticed, so the correction stays available.
+            body = "Sie liegt auch in der Zwischenablage, falls sie nicht ankam (Strg+V)."
+            notify(done or "Korrektur eingefügt", body)
+            return 0
+        if done:
+            notify(done)
+        time.sleep(self.cfg.clipboard_restore_delay_ms / 1000.0)
+        return 0
+
+    def review(self, load: Loader, *, recheck: bool = False) -> int:
+        """Let the user decide in the popup. `recheck`: time has passed since the text was
+        copied, so the user may have changed it, or may be in another window."""
+        captured, desktop, win = self.captured, self.desktop, self.win
+        came_from = desktop.windows.active_id() if recheck else win.id
+        try:
+            result = run_gtk_popup(
+                captured.text,
+                load,
+                notice="" if captured.replace else _copy_notice(win, self.why_not or captured.why_not),
+                copies=not captured.replace,
+                make_loader=preset_loaders(captured.text, self.cfg),
+                current_preset=self.cfg.prompt_preset,
+                ui_language=self.cfg.ui_language,
+            )
+        except Exception as exc:
+            if not _is_elsewhere(desktop, win):
+                self.deselect()
+            notify("Schreibprüfung nicht möglich", str(exc), urgency="critical", timeout_ms=5000)
+            return 1
+
+        if result.text is None:
+            if self.mode != "field":
+                desktop.windows.focus(came_from)
+            elif self.is_back(kept_focus=result.kept_focus):
+                self.deselect()
+            return 0
+        if not captured.replace or self.typer is None:
+            desktop.windows.focus(win.id)
+            return _copy_result(desktop, win, result.text)
+        # Losing the focus alone proves nothing: with focus-follows-mouse that happens
+        # all the time. But the user may have switched to another tab or chat.
+        back = self.is_back(kept_focus=result.kept_focus)
+        return self.put_back(result.text, back=back, recheck=recheck or not result.kept_focus)
+
+    def quick(self) -> int:
+        """Replace the text without asking, if every single change is a safe one."""
+        load = check_loader(self.captured.text, self.cfg)
+        try:
+            checked = load(CancelToken(), lambda _progress: None)
+        except Exception as exc:
+            error = error_text(exc)
+            body = " ".join(filter(None, (error.body, error.command, str(exc) if error.show_detail else "")))
+            notify(error.title, body, urgency="critical", timeout_ms=6000)
+            return 1
+        plan = checked.plan
+        if _needs_review(plan):
+            ready = [checked]
+
+            def loaded(cancel: CancelToken, on_progress: Callable[[Progress], None]) -> Checked:
+                """The answer that is there already. The popup can also ask once more."""
+                return ready.pop() if ready else load(cancel, on_progress)
+
+            return self.review(loaded, recheck=True)
+        if not plan.hunks:
+            notify("Alles korrekt")
+            return 0
+
+        count = len(plan.hunks)
+        corrections = "1 Korrektur" if count == 1 else f"{count} Korrekturen"
+        if self.desktop.clipboard.holds_secret():
+            notify(
+                "Geschützte Zwischenablage erkannt",
+                "Dort liegt inzwischen ein Passwort. Der Text wurde deshalb nicht korrigiert.",
+                urgency="normal",
+                timeout_ms=3500,
+            )
+            return 0
+        if not self.captured.replace or self.typer is None:
+            keys = "Strg+Umschalt+V" if self.win.is_terminal else "Strg+V"
+            return _copy_result(
+                self.desktop, self.win, plan.apply(), title=f"{corrections} kopiert", body=f"Mit {keys} einfügen."
+            )
+        # A window that can't be named may only be trusted where no window has a name.
+        named = self.win.id is not None
+        back = not _is_elsewhere(self.desktop, self.win) if named else not self.desktop.windows.can_identify
+        return self.put_back(plan.apply(), back=back, recheck=True, done=f"{corrections} angewendet")
+
+
+def _needs_review(plan: ProofreadPlan) -> bool:
+    """Whether the user has to look at it. A warning also says that parts weren't checked."""
+    return plan.suspicious or bool(plan.warning) or any(not hunk.enabled for hunk in plan.hunks)
 
 
 def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> int:
+    quick = args.mode == "quick"
+    mode = "selection" if quick else args.mode
     win = desktop.windows.active()
     if win.is_secret(cfg.blocked_apps):
         notify(
@@ -241,7 +492,7 @@ def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> 
             urgency="normal",
         )
         return 0
-    if args.mode == "field" and win.is_terminal:
+    if mode == "field" and win.is_terminal:
         notify("Terminal erkannt", "In zsh ersetzt Strg+X p die Eingabezeile direkt, ohne Maus und Zwischenablage.")
         return 0
 
@@ -259,7 +510,7 @@ def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> 
     if cfg.paste_mode == "type" and typer is None:
         notify("Automatisch ersetzen geht nicht", why_not, urgency="normal", timeout_ms=6000)
         return 1
-    if typer is not None and args.mode != "clipboard" and not backup.ok:
+    if typer is not None and mode != "clipboard" and not backup.ok:
         notify(
             "Zwischenablage geschützt (Abbruch)",
             f"{backup.error}. Ihr Inhalt bleibt unangetastet.",
@@ -268,96 +519,58 @@ def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> 
         )
         return 1
 
-    restore_needed = False
-    try:
+    with _ClipboardGuard(desktop.clipboard, backup) as guard:
         # Until the text is there, the clipboard may hold the marker.
-        restore_needed = typer is not None and args.mode != "clipboard"
+        guard.armed = typer is not None and mode != "clipboard"
         captured = capture_text(
-            desktop, win, args.mode, typer, settle_ms=args.settle_ms, while_settling=preload_gtk
+            desktop, win, mode, typer, settle_ms=args.settle_ms, while_settling=None if quick else preload_gtk
         )
         if captured.touched:
-            desktop.clipboard.restore(backup)
-        restore_needed = False
+            guard.restore()
+        guard.armed = False
 
+        job = _Job(cfg, desktop, win, typer, mode, captured, guard, why_not)
         text = captured.text
         if not text.strip():
-            _nothing_found(desktop, args.mode, by_hand=typer is None, why_not=why_not)
+            _nothing_found(desktop, mode, by_hand=typer is None, why_not=why_not)
             return 0
         if len(text) > cfg.max_input_chars:
+            if not _is_elsewhere(desktop, win):
+                job.deselect()
             notify(
                 "Text zu lang",
                 f"{len(text)} Zeichen überschreiten das Limit von {cfg.max_input_chars}.",
                 urgency="normal",
             )
             return 1
+        return job.quick() if quick else job.review(check_loader(text, cfg))
 
-        try:
-            result = run_gtk_popup(
-                text,
-                check_loader(text, cfg),
-                notice="" if captured.replace else _copy_notice(win, why_not or captured.why_not),
-                copies=not captured.replace,
-            )
-        except Exception as exc:
-            notify("Schreibprüfung nicht möglich", str(exc), urgency="critical", timeout_ms=5000)
-            return 1
 
-        if result.text is None:
-            desktop.windows.focus(win.id)
-            return 0
-        if not captured.replace or typer is None:
-            desktop.windows.focus(win.id)
-            return _copy_result(desktop, win, result.text)
+def _hand_over(args: argparse.Namespace) -> bool:
+    """Let the daemon do this check, because its popup opens faster. False: do it here.
 
-        # From here on the clipboard must hold the correction when something goes wrong.
-        def only_copy(title: str, body: str) -> int:
-            nonlocal restore_needed
-            restore_needed = False
-            return _copy_result(desktop, win, result.text, title=title, body=body)
-
-        elsewhere = ("Fokus gewechselt, Korrektur kopiert", "Das Fenster ist nicht mehr aktiv. Mit Strg+V einfügen.")
-        paste_delay_s = cfg.paste_delay_ms / 1000.0
-        verified = win.id is not None
-        if verified:
-            back = _wait_for_focus(desktop, win, paste_delay_s)
-        else:
-            # Nobody can say which window is active. If the popup had the focus all the
-            # time, closing it gives the focus back to where the text came from.
-            back = result.kept_focus and not desktop.windows.can_identify
-            time.sleep(0.25 if back else 0.0)
-        if not back:
-            return only_copy(*elsewhere)
-
-        def still_there() -> bool:
-            return not verified or desktop.windows.active_id() == win.id
-
-        restore_needed = verified
-        if not desktop.clipboard.set_text(result.text):
-            return only_copy("Text kopiert", "Bitte mit Strg+V einfügen.")
-        time.sleep(max(0.04, paste_delay_s))
-        if not still_there():
-            return only_copy(*elsewhere)
-        pressed = True
-        if args.mode == "field":
-            pressed = typer.press("ctrl+a")
-            time.sleep(0.035)
-            if not still_there():
-                return only_copy(*elsewhere)
-        if not (pressed and typer.press("ctrl+v")):
-            return only_copy("Text kopiert", f"{typer.tool} konnte ihn nicht einfügen. Bitte Strg+V drücken.")
-        if not verified:
-            # It may have gone wrong unnoticed, so the correction stays available.
-            notify("Korrektur eingefügt", "Sie liegt auch in der Zwischenablage, falls sie nicht ankam (Strg+V).")
-            return 0
-        time.sleep(cfg.clipboard_restore_delay_ms / 1000.0)
-        return 0
-    finally:
-        if restore_needed:
-            desktop.clipboard.restore(backup)
+    Inside the daemon, send_daemon_request() never asks, so this can't go in circles.
+    """
+    # The daemon has its own environment, so it wouldn't see another server from this one.
+    if args.mode not in TRIGGER_MODES or os.environ.get("PROOFREAD_NO_DAEMON") or os.environ.get("PROOFREAD_BASE_URL"):
+        return False
+    request = {
+        "command": "trigger",
+        "mode": args.mode,
+        "settle_ms": args.settle_ms,
+        "activation_token": os.environ.get("XDG_ACTIVATION_TOKEN", ""),
+    }
+    path = config_path(args.config)
+    if args.config or path.is_file():
+        request["config"] = str(path.absolute())
+    reply = send_daemon_request(request)
+    return reply is not None and reply.get("ok") is True
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if _hand_over(args):
+        return 0
     try:
         lock = _acquire_lock()
         if lock is None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from typing import Callable
 
 import gi
 
@@ -18,14 +19,18 @@ if (Gtk.get_major_version(), Gtk.get_minor_version()) < (4, 12):
     raise ImportError(f"GTK 4.12 oder neuer wird gebraucht, hier ist {Gtk.get_major_version()}.{Gtk.get_minor_version()}")
 
 from .client import Progress  # noqa: E402
-from .messages import error_text, hunk_explanation, hunk_label  # noqa: E402
+from .diff_guard import ProofreadPlan  # noqa: E402
+from .i18n import t  # noqa: E402
+from .messages import error_text, hunk_explanation, hunk_label, warning_text  # noqa: E402
 from .popup import (  # noqa: E402
     APP_ID,
-    PREVIEW_MODE_LABELS,
     PREVIEW_MODES,
     PopupResult,
     PopupState,
+    add_to_dictionary,
     build_preview_segments,
+    build_stream_segments,
+    can_apply_unseen,
     format_apply,
     format_count,
     format_held_back,
@@ -34,12 +39,22 @@ from .popup import (  # noqa: E402
     selected_preview_offset,
 )
 from .review import Checked, Loader, LoadTask  # noqa: E402
-from .theme import DARK, LIGHT, css, is_dark  # noqa: E402
+from .theme import DARK, LIGHT, Palette, css, is_dark  # noqa: E402
 
 _POLL_MS = 30
 # A result must be visible this long before Enter or a click can accept it.
 _ACCEPT_DELAY_S = 0.3
+# How often the text that the model is writing is drawn again.
+_STREAM_INTERVAL_S = 0.1
+_STATUS_MS = 2500
 _ENTER_KEYS = (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter)
+_TAB_KEYS = (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab)
+_PRESET_KEYS = {
+    Gdk.KEY_1: "de-en", Gdk.KEY_KP_1: "de-en",
+    Gdk.KEY_2: "de", Gdk.KEY_KP_2: "de",
+    Gdk.KEY_3: "en", Gdk.KEY_KP_3: "en",
+}  # fmt: skip
+_PRESETS = ("de-en", "de", "en")
 
 
 def _label(text: str = "", *classes: str, **props: object) -> Gtk.Label:
@@ -73,6 +88,21 @@ def _set_button_text(button: Gtk.Button, text: str) -> None:
     button.get_child().get_first_child().set_text(text)
 
 
+# One provider for each display. Another one for every window would pile up, and all of
+# them would be asked for every widget.
+_styles: dict[Gdk.Display, tuple[Gtk.CssProvider, Palette]] = {}
+
+
+def _style_display(display: Gdk.Display, palette: Palette) -> None:
+    provider, shown = _styles.get(display, (None, None))
+    if provider is None:
+        provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    if shown != palette:
+        provider.load_from_string(css(palette))
+        _styles[display] = (provider, palette)
+
+
 class ProofreadPopup:
     """One popup window. `view` is loading, review, clean or error."""
 
@@ -85,14 +115,19 @@ class ProofreadPopup:
         *,
         notice: str = "",
         copies: bool = False,
+        make_loader: Callable[[str], Loader] | None = None,
+        current_preset: str | None = None,
     ) -> None:
         self.original = original.replace("\r\n", "\n")
         self.result: str | None = None
         self.view = "loading"
         self.state: PopupState | None = None
         self.kept_focus = False
+        self.preset = current_preset
+        self.apply_when_ready = False  # Enter was pressed before there was a result
         self._load = load
         self._task = task
+        self._make_loader = make_loader
         self._notice = notice
         self._copies = copies
         self._was_active = False
@@ -100,12 +135,20 @@ class ProofreadPopup:
         self._closed = False
         self._accept_from = 0.0
         self._enter_held = False
+        self._escape_held = False
         self._syncing = False
+        self._plan: ProofreadPlan | None = None
+        self._streamed = ""
+        self._streamed_at = 0.0
+        self._entry: Gtk.Entry | None = None  # only while a change is edited
+        self._edited_index = 0
+        self._status_timer = 0
         self._shown_plan: object = None
         self._rows: list[tuple[Gtk.ListBoxRow, Gtk.CheckButton, Gtk.Label, Gtk.Label]] = []
+        self._row_words: list[tuple[Gtk.Label, Gtk.Label]] = []  # (before, after)
         self._ranges: list[tuple[int, int, int]] = []
 
-        self.window = Gtk.ApplicationWindow(application=app, title="Schreibprüfung")
+        self.window = Gtk.ApplicationWindow(application=app, title=t("app.title"))
         self.window.set_default_size(780, 540)
         self.window.connect("close-request", self._on_close_request)
         self._apply_theme()
@@ -121,18 +164,14 @@ class ProofreadPopup:
         self._show("loading")
         self.show_loading(Progress("asking"), 0.0)
         if task is not None:
-            GLib.timeout_add(_POLL_MS, self._poll)
+            GLib.timeout_add(_POLL_MS, self._poll, task)
 
     # ----- layout -----
 
     def _apply_theme(self) -> None:
         colour = self.window.get_color()
         self._palette = DARK if is_dark(colour.red, colour.green, colour.blue) else LIGHT
-        provider = Gtk.CssProvider()
-        provider.load_from_string(css(self._palette))
-        Gtk.StyleContext.add_provider_for_display(
-            self.window.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+        _style_display(self.window.get_display(), self._palette)
 
     def _build(self) -> None:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -140,7 +179,7 @@ class ProofreadPopup:
         self.window.set_child(root)
 
         header = Gtk.Box(spacing=10)
-        header.append(_label("Schreibprüfung", "proofread-title"))
+        header.append(_label(t("app.title"), "proofread-title"))
         self._pill = _label("", "proofread-pill", valign=Gtk.Align.CENTER)
         header.append(self._pill)
         self._meta = _label("", "proofread-dim", hexpand=True, halign=Gtk.Align.END)
@@ -177,12 +216,17 @@ class ProofreadPopup:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self._status = _label("", "proofread-status", xalign=0.0)
         self._bar = Gtk.ProgressBar()
-        waiting = self._text_view()
-        waiting.add_css_class("is-waiting")
-        waiting.get_buffer().set_text(self.original)
+        self._waiting = self._text_view()
+        buffer = self._waiting.get_buffer()
+        faded = self.window.get_color()
+        faded.alpha *= 0.5
+        buffer.create_tag("ins", background=self._palette.good_bg)
+        buffer.create_tag("pending", foreground_rgba=faded)
+        self._written_mark = buffer.create_mark("written", buffer.get_start_iter(), True)
+        self._show_stream("")
         page.append(self._status)
         page.append(self._bar)
-        page.append(self._framed(waiting, 90))
+        page.append(self._framed(self._waiting, 90))
         return page
 
     def _build_review(self) -> Gtk.Widget:
@@ -195,7 +239,7 @@ class ProofreadPopup:
         modes.add_css_class("linked")
         self._mode_buttons = []
         for index, mode in enumerate(PREVIEW_MODES):
-            button = Gtk.ToggleButton(label=PREVIEW_MODE_LABELS[mode], focusable=False)
+            button = Gtk.ToggleButton(label=t(f"mode.{mode}"), focusable=False)
             if self._mode_buttons:
                 button.set_group(self._mode_buttons[0])
             button.connect("toggled", self._on_mode_toggled, index)
@@ -229,13 +273,13 @@ class ProofreadPopup:
         page.append(self._framed(self._preview, 90))
 
         bar = Gtk.Box(spacing=12)
-        bar.append(_label("Änderungen", "proofread-heading"))
-        bar.append(_hint("j", "k", text="wählen"))
-        bar.append(_hint("Leertaste", text="ein/aus"))
+        bar.append(_label(t("review.changes"), "proofread-heading"))
+        bar.append(_hint("j", "k", text=t("hint.select")))
+        bar.append(_hint(t("key.space"), text=t("hint.toggle")))
         bar.append(Gtk.Box(hexpand=True))
-        self._undo_button = _button("Rückgängig", "u", self.undo, "flat")
-        self._all_button = _button("Alle sicheren", "a", self.enable_safe, "flat")
-        self._all_button.set_tooltip_text("Alle unbedenklichen Änderungen einschalten")
+        self._undo_button = _button(t("button.undo"), "u", self.undo, "flat")
+        self._all_button = _button(t("button.safe"), "a", self.enable_safe, "flat")
+        self._all_button.set_tooltip_text(t("button.safe.tooltip"))
         bar.append(self._undo_button)
         bar.append(self._all_button)
         page.append(bar)
@@ -251,11 +295,20 @@ class ProofreadPopup:
         self._held_back_text = _label("", xalign=0.0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self._held_back.append(self._held_back_text)
         self._rewrites_button = _button("", "Shift+A", self.enable_rewrites)
-        self._rewrites_button.set_tooltip_text(
-            "Schaltet alle ein, die hier noch aus sind. Geschützte Stellen wie URLs und Code bleiben aus."
-        )
+        self._rewrites_button.set_tooltip_text(t("button.rewrites.tooltip"))
         self._held_back.append(self._rewrites_button)
         page.append(self._held_back)
+
+        keys = Gtk.Box(spacing=12)
+        keys.append(_hint("Tab", text=t("hint.held_back")))
+        keys.append(_hint("e", text=t("hint.edit")))
+        keys.append(_hint("i", text=t("hint.ignore")))
+        keys.append(_hint("r", text=t("hint.rerun")))
+        self._key_status = _label(
+            "", "proofread-dim", hexpand=True, halign=Gtk.Align.END, ellipsize=Pango.EllipsizeMode.END
+        )
+        keys.append(self._key_status)
+        page.append(keys)
         return page
 
     def _build_message(self, symbol: str, css_class: str) -> tuple[Gtk.Box, Gtk.Label, Gtk.Label]:
@@ -269,8 +322,8 @@ class ProofreadPopup:
 
     def _build_clean(self) -> Gtk.Widget:
         page, title, body = self._build_message("✓", "proofread-tick")
-        title.set_text("Alles korrekt")
-        body.set_text("Es gibt nichts zu ändern.")
+        title.set_text(t("clean.title"))
+        body.set_text(t("clean.body"))
         return page
 
     def _build_error(self) -> Gtk.Widget:
@@ -286,8 +339,27 @@ class ProofreadPopup:
 
     def _build_footer(self) -> Gtk.Widget:
         footer = Gtk.Box(spacing=8)
+        self._preset_buttons: dict[str, Gtk.ToggleButton] = {}
+        if self._make_loader is not None:
+            presets = Gtk.Box()
+            presets.add_css_class("linked")
+            for number, preset in enumerate(_PRESETS, 1):
+                text = Gtk.Box(spacing=6)
+                text.append(_label(t(f"preset.{preset}")))
+                text.append(_label(str(number), "proofread-key", valign=Gtk.Align.CENTER))
+                button = Gtk.ToggleButton(child=text, focusable=False, active=preset == self.preset)
+                button.set_tooltip_text(t(f"preset.{preset}.tooltip"))
+                button.connect("clicked", lambda _button, name: self.switch_preset(name), preset)
+                self._preset_buttons[preset] = button
+                presets.append(button)
+            footer.append(presets)
         footer.append(Gtk.Box(hexpand=True))
-        self._cancel_button = _button("Abbrechen", "Esc", self.cancel)
+        # While loading: what Enter would do, or that it was pressed already.
+        self._queue_hint = _hint("Enter", text=t("loading.queue_hint"))
+        self._queued_badge = _label(t("loading.queued"), "proofread-pill", valign=Gtk.Align.CENTER)
+        footer.append(self._queue_hint)
+        footer.append(self._queued_badge)
+        self._cancel_button = _button(t("button.cancel"), "Esc", self.cancel)
         self._main_button = _button("", "Enter", self.confirm, "suggested-action")
         for button in (self._cancel_button, self._main_button):
             footer.append(button)
@@ -301,12 +373,41 @@ class ProofreadPopup:
         self._stack.set_visible_child_name(view)
         self._pill.set_visible(view == "review")
         self._main_button.set_visible(view != "loading")
-        _set_button_text(self._cancel_button, "Schließen" if view in ("clean", "error") else "Abbrechen")
+        _set_button_text(self._cancel_button, t("button.close" if view in ("clean", "error") else "button.cancel"))
         self._cancel_button.set_visible(view != "clean")
+        self._show_status("")
+        self._update_queued()
         self._update_banner()
 
+    def _update_queued(self) -> None:
+        """Show whether Enter was pressed early: a badge, or the button if it is there."""
+        loading = self.view == "loading"
+        self._queued_badge.set_visible(loading and self.apply_when_ready)
+        self._queue_hint.set_visible(loading and not self.apply_when_ready)
+        if self.apply_when_ready:
+            text = t("loading.queued")
+        elif self.view == "review" and self.state is not None:
+            text = format_apply(self.state.counts()[0], copies=self._copies)
+        else:
+            text = t("button.retry" if self.view == "error" else "button.close")
+        _set_button_text(self._main_button, text)
+
+    def _show_status(self, text: str) -> None:
+        """A short message next to the shortcuts that goes away by itself."""
+        if self._status_timer:
+            GLib.source_remove(self._status_timer)
+            self._status_timer = 0
+        self._key_status.set_text(text)
+        if text:
+            self._status_timer = GLib.timeout_add(_STATUS_MS, self._clear_status)
+
+    def _clear_status(self) -> bool:
+        self._status_timer = 0
+        self._key_status.set_text("")
+        return False
+
     def _update_banner(self) -> None:
-        warning = self.state.plan.warning if self.state and self.view == "review" else ""
+        warning = warning_text(self._plan.warning) if self._plan and self.view in ("review", "clean") else ""
         notice = self._notice if self.view in ("loading", "review") else ""
         text = "\n".join(part for part in (warning, notice) if part)
         self._banner.set_text(text)
@@ -321,21 +422,47 @@ class ProofreadPopup:
             self._bar.pulse()
         else:
             self._bar.set_fraction(position)
+        written = getattr(progress, "text", "") or ""
+        now = time.monotonic()
+        if written != self._streamed and now - self._streamed_at >= _STREAM_INTERVAL_S:
+            self._streamed_at = now
+            self._show_stream(written)
+
+    def _show_stream(self, written: str) -> None:
+        """Draw what the model has written so far, and the rest of the original faded."""
+        self._streamed = written
+        buffer = self._waiting.get_buffer()
+        buffer.set_text("")
+        for text, tag in build_stream_segments(self.original, written):
+            end = buffer.get_end_iter()
+            if tag == "pending":
+                buffer.move_mark(self._written_mark, end)
+            if tag == "plain":
+                buffer.insert(end, text)
+            else:
+                buffer.insert_with_tags_by_name(end, text, tag)
+        if written:
+            self._waiting.scroll_mark_onscreen(self._written_mark)
 
     def show_checked(self, checked: Checked) -> None:
-        plan = checked.plan
+        plan = self._plan = checked.plan
         self.state = PopupState(plan=plan, meta_label=checked.meta) if plan.has_changes or plan.suspicious else None
+        self.apply_when_ready = self.apply_when_ready and can_apply_unseen(plan)
         if self.state is None:
             self._meta.set_text(checked.meta)
-            self._show("clean")
             # Stays open until a key or click: if it closed by itself, an Enter meant
             # for it could send a message or run a command in the window below.
-            _set_button_text(self._main_button, "Schließen")
-            return
-        self._show("review")
-        self.refresh()
+            self._show("clean")
+        else:
+            self.state.select_first_held_back()
+            self._show("review")
+            self.refresh()
+        if self.apply_when_ready:
+            self._accept_from = 0.0  # decided already, so there is nothing to wait for
+            self._settle_queued()
 
     def show_error(self, exc: BaseException) -> None:
+        self.apply_when_ready = False
         text = error_text(exc)
         self._error_title.set_text(text.title)
         self._error_body.set_text(text.body)
@@ -344,7 +471,6 @@ class ProofreadPopup:
         self._error_detail.set_text(str(exc).split(": ", 1)[-1])  # without the endpoint name
         self._error_detail.set_visible(text.show_detail)
         self._show("error")
-        _set_button_text(self._main_button, "Noch einmal")
 
     def refresh(self) -> None:
         """Redraw the review from the state."""
@@ -356,13 +482,13 @@ class ProofreadPopup:
             self._shown_plan = state.plan
 
         enabled, total, _blocked = state.counts()
-        self._pill.set_text(format_count(enabled, total) if total else "Keine Änderungen")
+        self._pill.set_text(format_count(enabled, total) if total else t("review.no_changes"))
         if enabled:
             self._pill.remove_css_class("is-off")
         else:
             self._pill.add_css_class("is-off")
         self._meta.set_text(state.meta_label)
-        _set_button_text(self._main_button, format_apply(enabled, copies=self._copies))
+        self._update_queued()
         self._undo_button.set_sensitive(bool(state.undo_stack))
         held_back = state.held_back
         self._held_back.set_visible(bool(held_back))
@@ -373,13 +499,16 @@ class ProofreadPopup:
         self._update_banner()
 
         comparing = PREVIEW_MODES[self._mode] == "diff"
-        self._preview_heading.set_text("Das ändert sich" if comparing else "So sieht dein Text danach aus")
+        self._preview_heading.set_text(t("review.comparison" if comparing else "review.result"))
         self._syncing = True
         self._mode_buttons[self._mode].set_active(True)
         for index, (row, check, badge, explanation) in enumerate(self._rows):
             hunk = state.hunks[index]
             check.set_active(hunk.enabled)
-            badge.set_text(hunk_label(hunk) + ("" if hunk.enabled else " · aus"))
+            label = hunk_label(hunk)
+            badge.set_text(label if hunk.enabled else t("hunk.off", label=label))
+            for word, text in zip(self._row_words[index], hunk_parts(hunk)):
+                word.set_text(text)
             if hunk.enabled:
                 row.remove_css_class("is-off")
             else:
@@ -419,14 +548,15 @@ class ProofreadPopup:
     def _rebuild_rows(self) -> None:
         self._list.remove_all()
         self._rows = []
+        self._row_words = []
         for index, hunk in enumerate(self.state.hunks):
-            before, after = hunk_parts(hunk)
             check = Gtk.CheckButton(focusable=False, valign=Gtk.Align.CENTER)
             check.connect("toggled", self._on_check_toggled, index)
             line = Gtk.Box(spacing=8)
-            line.append(_label(before, "hunk-before", ellipsize=Pango.EllipsizeMode.END))
-            line.append(_label("→", "hunk-arrow"))
-            line.append(_label(after, "hunk-after", ellipsize=Pango.EllipsizeMode.END))
+            before = _label("", "hunk-before", ellipsize=Pango.EllipsizeMode.END)
+            after = _label("", "hunk-after", ellipsize=Pango.EllipsizeMode.END)
+            for part in (before, _label("→", "hunk-arrow"), after):
+                line.append(part)
             badge = _label("", "hunk-badge", hexpand=True, halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
             line.append(badge)
             explanation = _label(hunk_explanation(hunk), "hunk-explanation", xalign=0.0, wrap=True)
@@ -442,12 +572,12 @@ class ProofreadPopup:
             row.add_controller(double)
             self._list.append(row)
             self._rows.append((row, check, badge, explanation))
+            self._row_words.append((before, after))
 
     # ----- background work -----
 
-    def _poll(self) -> bool:
-        task = self._task
-        if self._closed or task is None:
+    def _poll(self, task: LoadTask) -> bool:
+        if self._closed or task is not self._task:  # closed, or replaced by a newer one
             return False
         if not task.done:
             self.show_loading(task.progress, task.elapsed)
@@ -459,9 +589,28 @@ class ProofreadPopup:
             self.show_error(task.error)
         return False
 
-    def _start(self, load: Loader) -> None:
-        self._task = LoadTask(load).start()
-        GLib.timeout_add(_POLL_MS, self._poll)
+    def rerun(self) -> None:
+        """Ask again. An answer that isn't there yet is dropped."""
+        if self._task is not None:
+            self._task.cancel()
+        self._discard_edit()
+        self.apply_when_ready = False
+        self.state = self._plan = None
+        self._meta.set_text("")
+        self._show_stream("")
+        self.show_loading(Progress("asking"), 0.0)
+        self._update_queued()
+        self._task = LoadTask(self._load).start()
+        GLib.timeout_add(_POLL_MS, self._poll, self._task)
+
+    def switch_preset(self, preset: str) -> None:
+        """Check again as another language. The preset in use needs no second check."""
+        if self._make_loader is not None and preset != self.preset:
+            self.preset = preset
+            self._load = self._make_loader(preset)
+            self.rerun()
+        for name, button in self._preset_buttons.items():
+            button.set_active(name == self.preset)
 
     # ----- actions -----
 
@@ -473,6 +622,7 @@ class ProofreadPopup:
 
     def _on_close_request(self, _window: Gtk.Window) -> bool:
         self._closed = True
+        self._show_status("")
         if self._task is not None:
             self._task.cancel()
         return False
@@ -488,30 +638,101 @@ class ProofreadPopup:
         """
         if time.monotonic() < self._accept_from:
             return
-        if self.view == "review":
-            self._close(self.state.current_text())
-        elif self.view == "clean":
-            self._close(None)
-        elif self.view == "error":
-            self.show_loading(Progress("asking"), 0.0)
-            self._start(self._load)
+        if self.view == "error":
+            self.rerun()
+        elif self.view != "loading":
+            self._accept()
+
+    def _accept(self) -> None:
+        self._commit_edit()
+        self._close(self.state.current_text() if self.state is not None else None)
+
+    def _toggle_queued(self) -> None:
+        """Enter came too early: apply as soon as that is possible, or take that back."""
+        self.apply_when_ready = not self.apply_when_ready
+        self._update_queued()
+        if self.apply_when_ready and self.view != "loading":
+            wait = max(0.0, self._accept_from - time.monotonic())
+            GLib.timeout_add(int(wait * 1000) + 1, self._settle_queued)
+
+    def _settle_queued(self) -> bool:
+        """Do what an early Enter asked for, once the result was visible long enough."""
+        if self._closed or not self.apply_when_ready or self.view == "loading":
+            return False
+        if time.monotonic() < self._accept_from:
+            return True
+        if not can_apply_unseen(self._plan):
+            self.apply_when_ready = False
+            self._update_queued()
+        elif not self._enter_held:  # else the key release comes back here
+            self._accept()
+        return False
+
+    def edit(self) -> None:
+        """Let the user type their own wording for the selected change."""
+        state = self.state
+        if state is None or not state.hunks or self._entry is not None:
+            return
+        index = self._edited_index = state.selected_index
+        after = self._row_words[index][1]
+        self._entry = Gtk.Entry(text=state.hunks[index].new_text, hexpand=True)
+        after.get_parent().insert_child_after(self._entry, after)
+        after.set_visible(False)
+        self._entry.grab_focus_without_selecting()
+        self._entry.set_position(-1)
+
+    def _discard_edit(self) -> str | None:
+        """Close the entry and return what was in it."""
+        entry, self._entry = self._entry, None
+        if entry is None:
+            return None
+        text = entry.get_text()
+        self._rows[self._edited_index][0].grab_focus()
+        entry.get_parent().remove(entry)
+        self._row_words[self._edited_index][1].set_visible(True)
+        return text
+
+    def _commit_edit(self) -> None:
+        text = self._discard_edit()
+        if text is not None:
+            self.state.edit_hunk(self._edited_index, text)
+            self.refresh()
+
+    def ignore_word(self) -> None:
+        """Put the selected word in the personal dictionary and leave it as it is."""
+        state = self.state
+        if state is None or not state.hunks:
+            return
+        try:
+            added = add_to_dictionary(state.hunks[state.selected_index].orig_text)
+        except OSError:
+            self._show_status(t("dictionary.failed"))
+            return
+        if added:
+            state.ignore_word(state.selected_index)
+            self.refresh()
+        self._show_status(t("dictionary.added" if added else "dictionary.no_word"))
 
     def toggle(self, index: int) -> None:
+        self._commit_edit()
         if self.state is not None:
             self.state.select_index(index)
             self.state.toggle_index(index)
             self.refresh()
 
     def undo(self) -> None:
+        self._commit_edit()
         if self.state is not None and self.state.undo():
             self.refresh()
 
     def enable_safe(self) -> None:
+        self._commit_edit()
         if self.state is not None:
             self.state.enable_all_safe()
             self.refresh()
 
     def enable_rewrites(self) -> None:
+        self._commit_edit()
         if self.state is not None:
             self.state.enable_rewrites()
             self.refresh()
@@ -520,20 +741,26 @@ class ProofreadPopup:
 
     def _on_mode_toggled(self, button: Gtk.ToggleButton, index: int) -> None:
         if button.get_active() and not self._syncing and self.state is not None:
+            self._commit_edit()
             self._mode = index
             self.refresh()
 
-    def _on_check_toggled(self, _check: Gtk.CheckButton, index: int) -> None:
-        if not self._syncing:
+    def _on_check_toggled(self, check: Gtk.CheckButton, index: int) -> None:
+        if self._syncing:
+            return
+        wanted = check.get_active()
+        self._commit_edit()  # this switches the edited change on already
+        if self.state.hunks[index].enabled != wanted:
             self.toggle(index)
 
     def _on_row_selected(self, _list: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if not self._syncing and row is not None and self.state is not None:
+            self._commit_edit()
             self.state.select_index(row.get_index())
             self.refresh()
 
     def _on_row_clicked(self, _gesture: Gtk.GestureClick, presses: int, _x: float, _y: float, index: int) -> None:
-        if presses == 2:
+        if presses == 2 and self._entry is None:  # else it selects a word in the entry
             self.toggle(index)
 
     def _on_preview_clicked(self, _gesture: Gtk.GestureClick, _presses: int, x: float, y: float) -> None:
@@ -543,25 +770,39 @@ class ProofreadPopup:
         offset = position.get_offset()
         for start, end, index in self._ranges:
             if start <= offset < end:
+                self._commit_edit()
                 self.state.select_index(index)
                 self.refresh()
                 return
 
     def handle_key(self, keyval: int, modifiers: Gdk.ModifierType = Gdk.ModifierType(0)) -> bool:
         ctrl = bool(modifiers & Gdk.ModifierType.CONTROL_MASK)
+        if self._entry is not None:
+            return self._handle_edit_key(keyval)
         if keyval in (Gdk.KEY_Escape, Gdk.KEY_q):
-            self.cancel()
+            if not self._escape_held:
+                self.cancel()
             return True
         too_early = self.view == "loading" or time.monotonic() < self._accept_from
         if keyval in _ENTER_KEYS:
-            # Enter pressed too early only counts after it was released, or its
-            # key repeat would accept the result a moment later.
-            self._enter_held = self._enter_held or too_early
-            if not self._enter_held:
+            # The key repeat of an early Enter must neither take it back nor accept the
+            # result a moment later. After an error there is nothing to apply.
+            if self._enter_held:
+                return True
+            self._enter_held = too_early
+            if not too_early:
                 self.confirm()
+            elif self.view != "error":
+                self._toggle_queued()
+            return True
+        if keyval in _PRESET_KEYS and self._make_loader is not None and not ctrl:
+            self.switch_preset(_PRESET_KEYS[keyval])
             return True
         if self.view == "loading":
             return True  # keys typed too early must not change anything
+        if keyval == Gdk.KEY_r and not ctrl:
+            self.rerun()
+            return True
         state = self.state
         if self.view != "review" or state is None:
             return False
@@ -581,12 +822,33 @@ class ProofreadPopup:
             state.enable_all_safe()
         elif keyval == Gdk.KEY_A:
             state.enable_rewrites()
+        elif keyval in _TAB_KEYS and not ctrl:
+            back = keyval == Gdk.KEY_ISO_Left_Tab or modifiers & Gdk.ModifierType.SHIFT_MASK
+            state.select_held_back(-1 if back else 1)
         elif keyval == Gdk.KEY_u:
             self.undo()
+            return True
+        elif keyval == Gdk.KEY_e and not ctrl:
+            self.edit()
+            return True
+        elif keyval == Gdk.KEY_i and not ctrl:
+            self.ignore_word()
             return True
         else:
             return False
         self.refresh()
+        return True
+
+    def _handle_edit_key(self, keyval: int) -> bool:
+        """Everything but Enter, Esc and Tab belongs to the entry."""
+        if keyval in _ENTER_KEYS:
+            self._enter_held = True  # its key repeat must not accept the whole text
+            self._commit_edit()
+        elif keyval == Gdk.KEY_Escape:
+            self._escape_held = True  # or close the popup
+            self._discard_edit()
+        elif keyval not in _TAB_KEYS:  # Tab would leave the entry open without the focus
+            return False
         return True
 
     def _on_active_changed(self, window: Gtk.Window, _property: object) -> None:
@@ -597,11 +859,15 @@ class ProofreadPopup:
             self._was_active = True
         else:
             self.kept_focus = False
-            self._enter_held = False  # another window gets the release
+            self._enter_held = self._escape_held = False  # another window gets the release
+            self._settle_queued()
 
     def handle_key_release(self, keyval: int) -> None:
         if keyval in _ENTER_KEYS:
             self._enter_held = False
+            self._settle_queued()
+        elif keyval == Gdk.KEY_Escape:
+            self._escape_held = False
 
 
 def make_app() -> Gtk.Application:
@@ -610,12 +876,30 @@ def make_app() -> Gtk.Application:
     return Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
 
 
-def run(original: str, load: Loader, task: LoadTask, *, notice: str, copies: bool) -> PopupResult:
+def run(
+    original: str,
+    load: Loader,
+    task: LoadTask,
+    *,
+    notice: str,
+    copies: bool,
+    make_loader: Callable[[str], Loader] | None = None,
+    current_preset: str | None = None,
+) -> PopupResult:
     app = make_app()
     popups: list[ProofreadPopup] = []
 
     def on_activate(gtk_app: Gtk.Application) -> None:
-        popup = ProofreadPopup(gtk_app, original, load, task, notice=notice, copies=copies)
+        popup = ProofreadPopup(
+            gtk_app,
+            original,
+            load,
+            task,
+            notice=notice,
+            copies=copies,
+            make_loader=make_loader,
+            current_preset=current_preset,
+        )
         popups.append(popup)
         popup.window.present()
 

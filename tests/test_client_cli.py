@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import http.server
 import io
 import json
@@ -13,9 +14,11 @@ import threading
 import unittest
 from unittest import mock
 
-from proofread import cli
-from proofread.client import ProofreadClientError, check_endpoint_health, proofread_with_fallback
+from proofread import cli, config as config_module
+from proofread.client import CompletionResult, ProofreadClientError, check_endpoint_health, proofread_with_fallback
 from proofread.config import EndpointConfig, ProofreadConfig
+from proofread.daemon import Daemon
+from proofread.dictionary import add_to_personal_dictionary
 from proofread.messages import error_text
 
 
@@ -83,6 +86,13 @@ class ClientAndCliTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.httpd.shutdown()
         cls.httpd.server_close()
+
+    def setUp(self) -> None:
+        # Neither the daemon nor the dictionary of whoever runs the tests may matter.
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PROOFREAD_")}
+        env |= {"XDG_CONFIG_HOME": str(self.dir), "XDG_RUNTIME_DIR": str(self.dir)}
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
 
     def test_fallback_skips_down_primary_and_disables_thinking(self) -> None:
         _FakeLLMHandler.response_text = "Ich hab das getestet."
@@ -190,6 +200,77 @@ class ClientAndCliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--config", path, "hallo", "welt"), (0, "Hallo, Welt.\n", ""))
         self.assertEqual(self.run_cli("--config", path, stdin="hallo welt"), (0, "Hallo, Welt.", ""))
 
+    def test_words_from_the_personal_dictionary_stay(self) -> None:
+        _FakeLLMHandler.response_text = "Das Output, bitte."
+        path = self.config({"base_url": f"http://127.0.0.1:{self.port}/v1", "api_key": "secret-token"})
+        self.assertEqual(self.run_cli("--config", path, stdin="das ouput bitte")[1], "Das Output, bitte.")
+        add_to_personal_dictionary("ouput")
+        self.assertEqual(self.run_cli("--config", path, stdin="das ouput bitte")[1], "Das ouput, bitte.")
+        data = json.loads(self.run_cli("--config", path, "--json", "--include-rewrites", stdin="das ouput bitte")[1])
+        self.assertEqual(data["result"], "Das ouput, bitte.")
+        self.assertNotIn("ouput", [h["orig_text"] for h in data["hunks"]])
+
+    def test_json_says_if_not_everything_was_checked(self) -> None:
+        path = self.config({"base_url": f"http://127.0.0.1:{self.port}/v1"})
+        for warning in ("Nicht alles geprüft: 1 von 2 Absätzen sind unverändert (zu lang)", ""):
+            completion = CompletionResult("Hallo Welt.", "stub", "m", warning=warning)
+            with mock.patch.object(cli, "proofread_with_fallback", return_value=completion):
+                data = json.loads(self.run_cli("--config", path, "--json", stdin="hallo welt")[1])
+            self.assertEqual((data["warning"], data.get("partial", False)), (warning, bool(warning)))
+
+    def test_a_running_daemon_answers(self) -> None:
+        path = self.config({"base_url": "http://127.0.0.1:1/v1"})  # nobody else can
+        reply = {"ok": True, "model_output": "Das Output ist hier.", "endpoint": "warm", "model": "m"}
+        with mock.patch.object(cli, "send_daemon_request", return_value=reply) as send:
+            done = self.run_cli("--config", path, stdin="das ouput ist hier")
+            self.assertEqual(done, (0, "Das Output ist hier.", ""))
+            send.assert_called_once_with({"command": "check", "text": "das ouput ist hier", "config": path})
+            # It doesn't know the personal dictionary, so this side applies it.
+            add_to_personal_dictionary("ouput")
+            data = json.loads(self.run_cli("--config", path, "--json", stdin="das ouput ist hier")[1])
+        self.assertEqual((data["result"], data["endpoint"]), ("Das ouput ist hier.", "warm"))
+
+    def test_the_real_daemon_gives_the_same_answer(self) -> None:
+        _FakeLLMHandler.response_text = "Ich muss das bereitstellen und testen."
+        path = self.config({"base_url": f"http://127.0.0.1:{self.port}/v1", "api_key": "secret-token"})
+        for args in ((), ("--json",), ("--json", "--include-rewrites")):
+            args, text = ("--config", path, *args), "ich muss das deployen und testen"
+            expected = self.run_cli(*args, stdin=text)
+            running = Daemon(preload=False)
+            running.open()
+            try:
+                with mock.patch.object(cli, "proofread_with_fallback", side_effect=AssertionError):
+                    self.assertEqual(self.run_cli(*args, stdin=text), expected)
+            finally:
+                running.close()
+
+    def test_without_the_daemon_nothing_changes(self) -> None:
+        _FakeLLMHandler.response_text = "Hallo, Welt."
+        url = f"http://127.0.0.1:{self.port}/v1"
+        path = self.config({"base_url": url, "api_key": "secret-token"})
+        for reply in (None, {"ok": False, "error": "unreachable"}, {"ok": True}):
+            with self.subTest(reply), mock.patch.object(cli, "send_daemon_request", return_value=reply) as send:
+                self.assertEqual(self.run_cli("--config", path, stdin="hallo welt"), (0, "Hallo, Welt.", ""))
+                send.assert_called_once()
+
+    def test_the_daemon_is_not_asked_for_what_it_cant_know(self) -> None:
+        _FakeLLMHandler.response_text = "Hallo, Welt."
+        path = self.config({"base_url": f"http://127.0.0.1:{self.port}/v1", "api_key": "secret-token"})
+        for args, env, text in (
+            (("--endpoint", f"http://127.0.0.1:{self.port}/v1"), {}, "hallo welt"),
+            (("--model", "other"), {}, "hallo welt"),
+            ((), {"PROOFREAD_NO_DAEMON": "1"}, "hallo welt"),
+            ((), {"PROOFREAD_CONFIG": path}, "hallo welt"),
+            (("--check-health",), {}, ""),
+        ):
+            with (
+                self.subTest(args=args, env=env),
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(cli, "send_daemon_request") as send,
+            ):
+                self.assertEqual(self.run_cli("--config", path, *args, stdin=text)[0], 0)
+                send.assert_not_called()
+
     def test_check_health_never_wakes_a_server_that_starts_on_demand(self) -> None:
         endpoint = {"base_url": "http://127.0.0.1:18476/v1", "api_key": "secret-token", "on_demand": True}
         for extra, ok, mark in (({}, True, "ON-DEMAND"), ({"ready_file": "/nonexistent/ready"}, False, "NOT-READY")):
@@ -211,6 +292,9 @@ class ClientAndCliTests(unittest.TestCase):
         self.assertIn("system_prompt bleibt ungenutzt", err)
 
     def test_mistakes_are_explained_without_a_traceback(self) -> None:
+        # Without a config the CLI asks the local service, which may really run on this computer.
+        absent = replace(config_module.DEFAULT_ENDPOINT, base_url="http://127.0.0.1:2/v1", api_key_file="/nonexistent/key")
+        self.enterContext(mock.patch.object(config_module, "DEFAULT_ENDPOINT", absent))
         for args, message in (
             (("--config", "/nonexistent.json"), "gibt es nicht"),
             (("--config", self.config()), "proofread setup"),

@@ -32,7 +32,7 @@
   sway = config.wayland.windowManager.sway;
   texts = import ./keybinds.nix {inherit lib;} {
     program = lib.getExe' cfg.package "proofread-desktop";
-    inherit (cfg.keybinds) selection field settleMs;
+    inherit (cfg.keybinds) selection field quick settleMs;
   };
 
   # Lua drops nil from tables, so "no key" has to be false.
@@ -119,10 +119,13 @@ in {
       inherit (json) type;
       default = {};
       example = {
+        ui_language = "en";
         paste_mode = "clipboard-safe";
-        max_input_chars = 6000;
       };
-      description = "More settings for {file}`config.json`. See docs/config.md.";
+      description = ''
+        More settings for {file}`config.json`, such as `ui_language` for the language of
+        the popup. See docs/config.md.
+      '';
     };
 
     keybinds = {
@@ -135,6 +138,14 @@ in {
         type = types.nullOr types.str;
         default = "Super+Shift+P";
         description = "Keys that proofread the whole text field. `null` for none.";
+      };
+      quick = mkOption {
+        type = types.nullOr types.str;
+        default = "Super+Alt+P";
+        description = ''
+          Keys that correct the selected text at once. The popup only opens if there is
+          something to decide. `null` for none.
+        '';
       };
       settleMs = mkOption {
         type = types.ints.unsigned;
@@ -178,6 +189,15 @@ in {
           keybind is Super+P, GNOME no longer switches monitors with it.
         '';
       };
+    };
+
+    daemon.enable = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Whether to run `proofread-daemon` in the graphical session. It keeps the app
+        loaded, so that the popup opens sooner. Everything works without it too.
+      '';
     };
 
     zsh.enable = lib.mkEnableOption "correcting the zsh command line with Ctrl+X P";
@@ -245,6 +265,21 @@ in {
     );
     wayland.windowManager.sway.extraConfig = lib.mkIf (cfg.keybinds.sway.enable && sway.enable) texts.sway;
     dconf.settings = lib.mkIf cfg.keybinds.gnome.enable texts.gnome;
+
+    systemd.user.services.proofread-daemon = lib.mkIf cfg.daemon.enable {
+      Unit = {
+        Description = "Keeps the proofread popup loaded";
+        After = ["graphical-session.target"];
+        PartOf = ["graphical-session.target"];
+      };
+      Service = {
+        ExecStart = "${cfg.package}/bin/proofread-daemon";
+        Restart = "on-failure";
+        # Not the wl-copy or xclip that still holds what the user copied.
+        KillMode = "process";
+      };
+      Install.WantedBy = ["graphical-session.target"];
+    };
 
     programs.zsh.initContent = lib.mkIf cfg.zsh.enable (lib.mkAfter ''
       source ${cfg.package}/share/proofread/proofread.zsh

@@ -2,12 +2,38 @@
 
 from __future__ import annotations
 
+import random
+import time
+import unicodedata
 import unittest
+from unittest import mock
 
-from proofread.diff_guard import apply_hunks, build_plan, damerau_levenshtein
+from proofread.diff_guard import Hunk, apply_hunks, build_plan, damerau_levenshtein, find_protected_spans, tokenize
 
 
-class DiffGuardTests(unittest.TestCase):
+class GuardTestCase(unittest.TestCase):
+    """Without the dictionaries of the system, so that every machine gets the same results."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch("proofread.diff_guard.is_known_word", lambda word: False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assert_applied(self, orig: str, model: str, reason: str | None = None) -> None:
+        plan = build_plan(orig, model)
+        self.assertEqual(plan.apply(), model)
+        if reason:
+            self.assertIn(reason, [h.reason for h in plan.hunks if h.enabled])
+
+    def assert_held(self, orig: str, model: str, reason: str | None = None, kind: str = "rewrite") -> None:
+        plan = build_plan(orig, model)
+        self.assertTrue(plan.hunks)
+        self.assertEqual(plan.apply(), orig)
+        if reason:
+            self.assertEqual({(h.kind, h.reason) for h in plan.hunks}, {(kind, reason)})
+
+
+class DiffGuardTests(GuardTestCase):
     def test_lowercase_german_case_and_punctuation(self) -> None:
         orig = "ich hab das eben getestet und es funktioniert endlich ohne probleme"
         model = "Ich hab das eben getestet, und es funktioniert endlich ohne Probleme."
@@ -222,6 +248,266 @@ class DiffGuardTests(unittest.TestCase):
         ):
             with self.subTest(src=src, bad=bad):
                 self.assertEqual(build_plan(src, bad).apply(), expected)
+
+
+class TokenizerTests(GuardTestCase):
+    def test_nothing_gets_lost(self) -> None:
+        for text in (
+            "10\u00a0km", "z.\u202fB.", "a\rb\r\nc\nd", "a\fb\vc", "a\u2028b\u2029c\x85d", "a\u200bb\u00adc",
+            "a\u0308pfel \u0308", "foo_bar 👩‍💻 ½", "", " \t\u3000 ",
+        ):  # fmt: skip
+            with self.subTest(text=text):
+                tokens = tokenize(text)
+                self.assertEqual("".join(t.text for t in tokens), text)
+                self.assertTrue(all(text[t.start : t.end] == t.text for t in tokens))
+
+    def test_kinds(self) -> None:
+        self.assertEqual(
+            [t.kind for t in tokenize("a\u0308b\u00a0\u202fc\r\u2028.")],
+            ["WORD", "SPACE", "WORD", "NEWLINE", "SPACE", "PUNCT"],
+        )
+
+    def test_non_breaking_spaces_survive(self) -> None:
+        plan = build_plan("es sind 10\u00a0km bis z.\u202fB. koeln", "Es sind 10 km bis z. B. Köln")
+        self.assertEqual(plan.apply(), "Es sind 10\u00a0km bis z.\u202fB. Köln")
+        self.assertEqual(len(plan.hunks), 2)
+
+    def test_decomposed_unicode(self) -> None:
+        orig = unicodedata.normalize("NFD", "die größe läuft über das ding")
+        self.assertFalse(build_plan(orig, "die größe läuft über das ding").has_changes)
+
+        plan = build_plan(orig, "Die Größe läuft über das Ding.")
+        self.assertEqual([h.new_text for h in plan.hunks], ["Die", "Größe", "Ding", "."])
+        for h in plan.hunks:
+            self.assertEqual(orig[h.orig_start : h.orig_end], h.orig_text)
+        self.assertEqual(unicodedata.normalize("NFC", plan.apply()), "Die Größe läuft über das Ding.")
+
+    def test_protected_spans_in_decomposed_unicode(self) -> None:
+        orig = unicodedata.normalize("NFD", "schön: ~/bücher/liste.txt")
+        start, end, _ = find_protected_spans(orig)[0]
+        self.assertEqual(unicodedata.normalize("NFC", orig[start:end]), "~/bücher/liste.txt")
+
+
+class SafetyTests(GuardTestCase):
+    def test_negation_is_never_flipped(self) -> None:
+        for orig, model in (
+            ("das ist möglich", "das ist unmöglich"),
+            ("das ist unmöglich", "das ist möglich"),
+            ("das ist unmoeglich", "das ist möglich"),
+            ("ich habe keine zeit", "ich habe eine zeit"),
+            ("ich habe eine zeit", "ich habe keine zeit"),
+            ("mit keinem wort", "mit einem wort"),
+            ("keine häuser", "kleine häuser"),
+            ("das geht nicht mehr", "das geht mehr"),
+            ("das geht mehr", "das geht nicht mehr"),
+            ("this is not good", "this is good"),
+            ("i do know", "i don't know"),
+            ("it can't work", "it can work"),
+            ("it doesnt work", "it does work"),
+            ("this is possible", "this is impossible"),
+            ("i never saw it", "i ever saw it"),
+            ("niemand war da", "jemand war da"),
+        ):
+            with self.subTest(orig=orig, model=model):
+                self.assert_held(orig, model, "negation")
+
+    def test_misspelt_negations_are_fixed(self) -> None:
+        for orig, model in (
+            ("das geht nciht mehr", "das geht nicht mehr"),
+            ("ich habe kiene zeit", "ich habe keine zeit"),
+            ("das ist unmöglch", "das ist unmöglich"),
+            ("das ist unmoeglich", "das ist unmöglich"),
+            ("i dont know", "i don't know"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_applied(orig, model)
+
+    def test_numbers_keep_their_value(self) -> None:
+        for orig, model in (
+            ("es sind -5 Grad", "es sind 5 Grad"),
+            ("-5 Grad", "5 Grad"),
+            ("es sind −5,5 Grad", "es sind 5,5 Grad"),
+            ("es sind +5 Grad", "es sind -5 Grad"),
+            ("es sind 5 Grad", "es sind -5 Grad"),
+            ("es sind 3,5 Grad", "es sind 35 Grad"),
+            ("es sind 3,5 Grad", "es sind 3.5 Grad"),
+            ("es sind 10 000 Euro", "es sind 10000 Euro"),
+        ):
+            with self.subTest(orig=orig, model=model):
+                self.assert_held(orig, model)
+        self.assert_applied("es sind -5", "es sind -5.")
+
+    def test_file_names_and_dotted_names_are_protected(self) -> None:
+        for orig, model in (
+            ("siehe readme.md dazu", "siehe README.md dazu"),
+            ("config.json fehlt", "Config.json fehlt"),
+            ("siehe Notizen.TXT dazu", "siehe Notizen.txt dazu"),
+            ("nimm foo.bar dafür", "nimm Foo.bar dafür"),
+            ("nimm os.path dafür", "nimm os. Path dafür"),
+            ("siehe main.c dazu", "siehe main.C dazu"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_held(orig, model, "protected")
+        self.assert_applied("siehe readme.md", "siehe readme.md.")
+
+    def test_missing_space_after_a_sentence_is_no_dotted_name(self) -> None:
+        self.assert_applied("alles gut.ich komme", "Alles gut. Ich komme.")
+        self.assert_applied("z.b. morgen", "z. B. morgen")
+
+    def test_two_real_words_are_not_swapped(self) -> None:
+        for orig, new in (("Meier", "Meyer"), ("adapt", "adopt"), ("machte", "macht"), ("contract", "contact")):
+            with self.subTest(orig=orig):
+                plan = build_plan(orig, new, is_known=lambda word: True)
+                self.assertEqual([(h.kind, h.enabled, h.reason) for h in plan.hunks], [
+                    ("rewrite", False, "real-word-swap"),
+                ])
+                # A typo is not in the dictionary, and without a dictionary nothing changes.
+                self.assertEqual(build_plan(orig, new, is_known=lambda word: word == new.lower()).apply(), new)
+                self.assertEqual(build_plan(orig, new).apply(), new)
+
+    def test_common_real_word_typos_are_still_fixed(self) -> None:
+        for orig, new in (("das", "dass"), ("seit", "seid"), ("den", "denn"), ("wen", "wenn"), ("wieder", "wider")):
+            for a, b in ((orig, new), (new, orig)):
+                with self.subTest(orig=a, new=b):
+                    self.assertEqual(build_plan(a, b, is_known=lambda word: True).apply(), b)
+        for orig, new in (("fr", "für"), ("par", "paar"), ("gemach", "gemacht"), ("form", "from")):
+            with self.subTest(orig=orig):
+                self.assertEqual(build_plan(orig, new, is_known=lambda word: True).apply(), new)
+
+
+class ValidFixTests(GuardTestCase):
+    def test_word_splits(self) -> None:
+        for orig, model in (
+            ("das laeuft garnicht gut", "das läuft gar nicht gut"),
+            ("Garkeinen plan", "Gar keinen plan"),
+            ("thanks alot for it", "thanks a lot for it"),
+            ("atleast it works", "at least it works"),
+            ("zumbeispiel morgen", "zum Beispiel morgen"),
+            ("sodass es geht", "so dass es geht"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_applied(orig, model, "word-split")
+        self.assert_held("das autohaus da", "das auto haus da", "rewrite")
+        self.assert_held("nachdem essen", "nach dem essen", "rewrite")
+
+    def test_compound_joins(self) -> None:
+        self.assert_applied(
+            "die daten bank verbindung laeuft", "Die Datenbankverbindung läuft.", "compound-join"
+        )
+        self.assert_applied("der fest netz anschluss kasten", "der Festnetzanschlusskasten")
+        self.assert_held("a bc de fg hi", "abcdefghi")
+        self.assert_held("Hallo. Welt", "HalloWelt")
+
+    def test_doubled_words(self) -> None:
+        for orig, model in (
+            ("das ist ist gut", "das ist gut"),
+            ("the the server", "the server"),
+            ("The the server", "The server"),
+            ("ich komme komme", "ich komme"),
+            ("das geht nicht nicht", "das geht nicht"),
+            ("es ist ist ist so", "es ist so"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_applied(orig, model, "doubled-word")
+        for orig, model in (
+            ("Leute, die die Tür öffnen", "Leute, die Tür öffnen"),
+            ("i know that that works", "i know that works"),
+            ("das ist, ist gut", "das ist, gut"),
+            ("das ist mal gut", "das ist gut"),
+        ):
+            with self.subTest(orig=orig):
+                self.assertIn(("rewrite", False), [(h.kind, h.enabled) for h in build_plan(orig, model).hunks])
+
+    def test_grammar_is_its_own_kind_and_off(self) -> None:
+        for orig, model in (
+            ("mit den hund", "mit dem hund"),
+            ("ich sehe ein hund", "ich sehe einen hund"),
+            ("ich sehe eine hund", "ich sehe einen hund"),
+            ("er ist in haus", "er ist im haus"),
+            ("er ist an see", "er ist am see"),
+            ("wir gehen zu schule", "wir gehen zur schule"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_held(orig, model, "inflection", kind="grammar")
+
+    def test_capital_letter_of_a_camel_case_name(self) -> None:
+        self.assert_applied("das liegt auf gitHub", "das liegt auf GitHub")
+        for orig, model in (
+            ("mein iPhone da", "mein IPhone da"),
+            ("nimm enableThinking da", "nimm enablethinking da"),
+            ("siehe gitHub.com/a da", "siehe GitHub.com/a da"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_held(orig, model, "protected")
+
+    def test_full_stop_after_a_url(self) -> None:
+        for orig, model in (
+            ("siehe https://example.com/a", "siehe https://example.com/a."),
+            ("siehe https://example.com/a\ndanke", "siehe https://example.com/a.\ndanke"),
+            ("siehe https://example.com/a dann geht es", "siehe https://example.com/a. Dann geht es"),
+            ("siehe https://example.com/a, Danke", "siehe https://example.com/a. Danke"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_applied(orig, model)
+        self.assert_held("siehe https://example.com/a dann", "siehe https://example.com/a. dann", "protected")
+        self.assert_held("siehe https://example.com/a", "siehe https://example.com/a/", "protected")
+
+
+class GroupTests(GuardTestCase):
+    def test_both_ends_of_a_moved_word(self) -> None:
+        plan = build_plan("ich habe heute das buch gelesen", "ich habe das buch heute gelesen")
+        self.assertEqual([(h.group, h.enabled) for h in plan.hunks], [(1, False), (1, False)])
+        self.assertEqual(plan.to_dict()["hunks"][0]["group"], 1)
+        for h in plan.hunks:
+            h.enabled = True
+        self.assertEqual(plan.apply(), "ich habe das buch heute gelesen")
+
+    def test_only_within_a_sentence_or_line(self) -> None:
+        for gap in (". ", "\n"):
+            plan = build_plan(f"ich kam heute an{gap}wir gehen dann", f"ich kam an{gap}wir gehen heute dann")
+            self.assertEqual([h.group for h in plan.hunks], [None, None])
+
+    def test_default(self) -> None:
+        self.assertIsNone(Hunk(0, 0, 0, "", "a", "rewrite", False).group)
+
+
+class AlignmentTests(GuardTestCase):
+    def test_all_hunks_together_give_the_model_output(self) -> None:
+        rnd = random.Random(7)
+        parts = [
+            "ich", "Ich", "daten", "bank", "datenbank", "größe", "groesse", "garnicht", "gar", "nicht", "-", "5",
+            ".", ",", "!", " ", " ", " ", "\n", "\n\n", "https://example.com/a", "foo.bar", "don't", "dont",
+        ]  # fmt: skip
+        for length in [12] * 400 + [500] * 10:
+            orig = [rnd.choice(parts) for _ in range(length)]
+            model = [rnd.choice(parts) if rnd.random() < 0.1 else part for part in orig if rnd.random() > 0.05]
+            plan = build_plan("".join(orig), "".join(model))
+            if not plan.original.strip() or not plan.model_output.strip():
+                continue
+            for h in plan.hunks:
+                self.assertEqual(plan.original[h.orig_start : h.orig_end], h.orig_text)
+                h.enabled = True
+            self.assertEqual(plan.apply(), plan.model_output)
+
+    def test_insertion_stays_behind_replaced_punctuation(self) -> None:
+        plan = build_plan("dont!! da", "dont-5 da")
+        for h in plan.hunks:
+            h.enabled = True
+        self.assertEqual(plan.apply(), "dont-5 da")
+
+    def test_long_repetitive_text_is_fast(self) -> None:
+        line = "ich hab das eben getestet und es laeuft leider nciht "
+        fixed = "Ich hab das eben getestet, und es läuft leider nicht. "
+        for end in ("", "\n"):
+            started = time.perf_counter()
+            plan = build_plan((line + end) * 75, (fixed + end) * 75)
+            # Usually 0.04 s, and it was over 1 s before.
+            self.assertLess(time.perf_counter() - started, 0.5)
+            self.assertEqual(plan.apply().strip(), ((fixed + end) * 75).strip())
+
+    def test_changed_lines_are_compared_with_their_own_line(self) -> None:
+        plan = build_plan("- das haus\n- das auto\n- das rad", "- Das Haus\n- Das Auto\n- Das Rad")
+        self.assertEqual(plan.apply(), "- Das Haus\n- Das Auto\n- Das Rad")
 
 
 if __name__ == "__main__":

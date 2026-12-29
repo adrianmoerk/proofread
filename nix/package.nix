@@ -35,9 +35,10 @@ in
         ../tools
         ../shell
         ../editors
-        # The tests read these two.
+        # The tests read these.
         ../contrib
         ../docs/config.md
+        ../nix/keybinds.nix
       ];
     };
 

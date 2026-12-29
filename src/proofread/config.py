@@ -10,6 +10,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from .i18n import UI_LANGUAGES
 from .prompts import CUSTOM, DEFAULT_PRESET, PRESETS
 
 DESKTOPS = ("auto", "niri", "hyprland", "sway", "kde", "gnome", "x11")
@@ -94,6 +95,7 @@ class ProofreadConfig:
     system_prompt: str = PRESETS[DEFAULT_PRESET]  # the resolved text, whatever the preset
     desktop: str = "auto"
     paste_mode: str = "auto"
+    ui_language: str = "auto"  # of the popup; "auto" follows the locale
     blocked_apps: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
 
@@ -225,6 +227,7 @@ def parse_config(data: Any) -> ProofreadConfig:
             system_prompt=prompt,
             desktop=_choice(data, "desktop", DESKTOPS, "auto"),
             paste_mode=_choice(data, "paste_mode", PASTE_MODES, "auto"),
+            ui_language=_choice(data, "ui_language", UI_LANGUAGES, "auto"),
             blocked_apps=tuple(str(app).lower() for app in data.get("blocked_apps") or ()),
             warnings=warnings,
         )

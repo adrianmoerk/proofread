@@ -5,6 +5,8 @@
   # Such as "Super+Shift+P", or null for no keybind
   selection,
   field,
+  # Corrects the selection at once, and only opens the popup if there is something to decide
+  quick ? "Super+Alt+P",
   # How long the keys may still be held down before text is copied
   settleMs,
 }: let
@@ -39,16 +41,22 @@
   in
     lib.concatStringsSep separator (map (mod: names.${mod}) parsed.mods ++ [parsed.key]);
 
+  # The titles are those of src/proofread/keybinds.py.
   binds =
     lib.optional (selection != null) {
       keys = selection;
       mode = "selection";
-      title = "Proofread selection";
+      title = "Schreibprüfung: markierter Text";
     }
     ++ lib.optional (field != null) {
       keys = field;
       mode = "field";
-      title = "Proofread whole text field";
+      title = "Schreibprüfung: ganzes Eingabefeld";
+    }
+    ++ lib.optional (quick != null) {
+      keys = quick;
+      mode = "quick";
+      title = "Schreibprüfung: markierten Text sofort korrigieren";
     };
   arguments = bind: ["--mode" bind.mode "--settle-ms" (toString settleMs)];
   command = bind: lib.concatStringsSep " " ([program] ++ arguments bind);

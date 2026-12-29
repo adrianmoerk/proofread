@@ -77,7 +77,11 @@
         programs.zsh.enable = true;
         programs.proofread = {
           systemPrompt = "Nur Kommas.";
-          extraSettings.paste_mode = "clipboard-safe";
+          extraSettings = {
+            paste_mode = "clipboard-safe";
+            ui_language = "en";
+          };
+          daemon.enable = true;
           keybinds = {
             field = "Ctrl+Alt+F9";
             niri.enable = true;
@@ -113,6 +117,11 @@
       sway.enable = true;
     };
   };
+
+  # The lines about the quick keybind, with this value for the option
+  quickBinds = quick:
+    lib.filter (lib.hasInfix ''"quick"'') (lib.splitString "\n"
+      (standalone {programs.proofread.keybinds = {inherit quick;};}).programs.proofread.keybinds.niri.text);
 
   # name = [actual expected]
   expectations = {
@@ -173,20 +182,47 @@
         mediaKeys = "org/gnome/settings-daemon/plugins/media-keys";
         program = "${alice.programs.proofread.package}/bin/proofread-desktop";
       in {
-        ${mediaKeys}.custom-keybindings = "@as ['/${mediaKeys}/custom-keybindings/proofread-selection/','/${mediaKeys}/custom-keybindings/proofread-field/']";
+        ${mediaKeys}.custom-keybindings = "@as ['/${mediaKeys}/custom-keybindings/proofread-selection/','/${mediaKeys}/custom-keybindings/proofread-field/','/${mediaKeys}/custom-keybindings/proofread-quick/']";
         "${mediaKeys}/custom-keybindings/proofread-selection" = {
-          name = "Proofread selection";
+          name = "Schreibprüfung: markierter Text";
           binding = "<Super>p";
           command = "${program} --mode selection --settle-ms 200";
         };
         "${mediaKeys}/custom-keybindings/proofread-field" = {
-          name = "Proofread whole text field";
+          name = "Schreibprüfung: ganzes Eingabefeld";
           binding = "<Control><Alt>F9";
           command = "${program} --mode field --settle-ms 200";
+        };
+        "${mediaKeys}/custom-keybindings/proofread-quick" = {
+          name = "Schreibprüfung: markierten Text sofort korrigieren";
+          binding = "<Super><Alt>p";
+          command = "${program} --mode quick --settle-ms 200";
         };
         "org/gnome/mutter/keybindings".switch-monitor = "@as ['XF86Display']";
       })
     ];
+    "the quick keybind can be changed" = [
+      (map (lib.hasInfix "    Ctrl+Alt+F10 repeat=false ") (quickBinds "Ctrl+Alt+F10"))
+      [true]
+    ];
+    "the quick keybind can be switched off" = [(quickBinds null) []];
+    "the daemon runs in the graphical session" = [
+      (let
+        unit = alice.systemd.user.services.proofread-daemon;
+      in {
+        inherit (unit.Unit) After PartOf;
+        inherit (unit.Service) ExecStart Restart;
+        inherit (unit.Install) WantedBy;
+      })
+      {
+        After = ["graphical-session.target"];
+        PartOf = ["graphical-session.target"];
+        ExecStart = ["${alice.programs.proofread.package}/bin/proofread-daemon"];
+        Restart = "on-failure";
+        WantedBy = ["graphical-session.target"];
+      }
+    ];
+    "the daemon only runs on request" = [(bob.systemd.user.services ? proofread-daemon) false];
   };
 
   # What Alice's config.json has to say
@@ -209,6 +245,7 @@
     prompt_preset = "custom";
     system_prompt = "Nur Kommas.";
     paste_mode = "clipboard-safe";
+    ui_language = "en";
   };
   wrong = lib.filterAttrs (_: pair: lib.head pair != lib.last pair) expectations;
 in
@@ -247,14 +284,20 @@ in
         jq --exit-status '.prompt_preset == "custom" and .system_prompt == "Only commas."' "$config"
       done
 
+      echo "== daemon"
+      test -e "$alice/.config/systemd/user/graphical-session.target.wants/proofread-daemon.service"
+      test -x ${alice.programs.proofread.package}/bin/proofread-daemon
+
       echo "== niri"
       echo 'include "${alice.xdg.configFile."niri/proofread.kdl".source}"' > config.kdl
       niri validate -c config.kdl
       grep -F 'Super+p repeat=false' ${alice.xdg.configFile."niri/proofread.kdl".source}
+      grep -F 'Super+Alt+p repeat=false' ${alice.xdg.configFile."niri/proofread.kdl".source}
 
       echo "== Sway"
       for config in "$alice/.config/sway/config" "$bob/.config/sway/proofread.conf"; do
         grep -F 'bindsym --no-repeat Mod4+p exec' "$config"
+        grep -F 'bindsym --no-repeat Mod4+Mod1+p exec' "$config"
         # Without a graphics device, only the checks of the config itself run.
         WLR_BACKENDS=headless WLR_RENDERER=pixman sway --validate --config "$config"
       done
@@ -268,6 +311,7 @@ in
         grep -q 'config ok' result
       done
       grep -F 'hl.bind("SUPER + p", ' "$alice/.config/hypr/hyprland.lua"
+      grep -F 'hl.bind("SUPER + ALT + p", ' "$alice/.config/hypr/hyprland.lua"
 
       touch "$out"
     ''
