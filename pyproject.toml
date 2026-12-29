@@ -10,11 +10,12 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-# GTK 4.12 or newer and its GObject introspection data come from the distribution.
-dependencies = ["PyGObject>=3.46"]
+# GTK 4.12 or newer and its GObject introspection data come from the distribution on Linux.
+dependencies = ["PyGObject>=3.46; sys_platform == 'linux'"]
 classifiers = [
   "Environment :: X11 Applications :: GTK",
   "Natural Language :: German",
+  "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Topic :: Text Processing :: Linguistic",
@@ -26,6 +27,7 @@ proofread-popup = "proofread.popup_cli:main"
 proofread-desktop = "proofread.desktop_cli:main"
 proofread-wayland = "proofread.desktop_cli:main"
 proofread-daemon = "proofread.daemon:main"
+proofread-windows = "proofread.windows.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

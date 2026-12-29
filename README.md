@@ -256,10 +256,14 @@ shortcuts open the popup sooner. Everything works without it too. On NixOS, set
 `programs.proofread.daemon.enable = true`. Elsewhere, see
 [docs/install-linux.md](docs/install-linux.md#the-daemon).
 
-## Windows (experimental)
+## Windows
 
-[contrib/windows](contrib/windows/README.md) has a small script without a popup: copy text,
-press `Ctrl+Alt+P`, paste. **Nobody has tested it on a real Windows computer yet.**
+[contrib/windows](contrib/windows/README.md) documents the standalone portable **`proofread.exe`**
+(system tray, global shortcuts `Ctrl+Alt+P` / `Ctrl+Alt+Shift+P` / `Ctrl+Alt+Q`, full review
+popup, auto-replace, and automatic first-run download of `llama-server.exe` + Gemma 4 E2B or
+Ollama/remote servers). Built automatically via
+[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) or locally with
+`.\packaging\windows\build.ps1`.
 
 ## Privacy and safety
 

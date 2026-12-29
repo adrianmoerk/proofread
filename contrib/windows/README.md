@@ -1,38 +1,58 @@
-# Windows helper (experimental)
+# Windows (`proofread.exe`)
 
-A small script that corrects the text in the clipboard. It uses the same client and the
-same safety check as the Linux version, but has no popup.
+Standalone portable Windows app with a system tray icon, global shortcuts, full review popup,
+auto-replace, and optional self-contained Gemma 4 E2B + `llama-server.exe` management.
 
-**Not tested on a real Windows computer yet.** The tests only cover the part that doesn't
-depend on Windows. Reports are welcome.
+## Download or build `proofread.exe`
 
-## Setup
+- **GitHub Actions / Releases:** Push to `main` or tag `v*` to run
+  [`.github/workflows/build-windows.yml`](../../.github/workflows/build-windows.yml), which
+  builds and uploads `proofread.exe` (+ SHA-256) automatically on `windows-latest`.
+- **Build locally on Windows:**
 
-1. Install [Python 3.11](https://www.python.org/downloads/windows/) or newer (with tcl/tk,
-   which is the default) and [Ollama](https://ollama.com/download/windows).
-2. Get the model: `ollama pull gemma4:e2b`
-3. Save this as `%USERPROFILE%\.config\proofread\config.json`:
+  ```powershell
+  .\packaging\windows\build.ps1
+  ```
 
-   ```json
-   {
-     "endpoints": [
-       { "name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "gemma4:e2b" }
-     ],
-     "prompt_preset": "de-en"
-   }
-   ```
+  This produces a single portable `dist\proofread.exe` that you can send around without
+  requiring Python on the target machine.
 
-4. Start it from a copy of this repository: `py contrib\windows\proofread_windows.py`
+## First run
 
-A `llama-server.exe` works too, with its own address in `base_url`. The other settings are
-in [docs/config.md](../../docs/config.md); those about desktops and pasting don't apply.
+Double-click `proofread.exe`. On the first launch, the setup window lets you pick:
 
-## Use
+1. **Text language:** German + English technical terms (`de-en`), German (`de`), or English (`en`).
+2. **Model backend:**
+   - **Local Gemma 4 E2B (recommended):** Automatically downloads `llama-server.exe` (Vulkan
+     GPU with CPU fallback) and the SHA-256-verified Gemma 4 E2B GGUF (~2.6 GB) into
+     `%LOCALAPPDATA%\proofread\llm\` and runs it silently in the background while
+     `proofread.exe` is open.
+   - **Ollama** (`http://127.0.0.1:11434/v1`, model `gemma4:e2b`)
+   - **LM Studio / Custom OpenAI-compatible server**
 
-1. Copy text with `Ctrl+C`.
-2. Press `Ctrl+Alt+P` and wait for the sound.
-3. Paste with `Ctrl+V`.
+## Shortcuts
 
-Capitalization, punctuation and typos are corrected. Changes in wording are left out,
-because there is no popup to review them. Entries that a password manager marks as secret
-aren't read.
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Alt+P` | Review highlighted text in the popup and replace it |
+| `Ctrl+Alt+Shift+P` | Select and review the whole text field |
+| `Ctrl+Alt+Q` | Quick-apply safe fixes without opening the popup (opens popup if anything is held back) |
+
+Right-click the green checkmark icon in the Windows system tray to check the clipboard,
+start/stop the local model (to free ~3 GB RAM), switch between Auto-replace and
+Clipboard-safe mode, edit `config.json` / `dictionary.txt`, or re-run Setup.
+
+## Safety
+
+- Password manager windows (KeePass, Bitwarden, 1Password, Proton Pass, etc.) and clipboard
+  entries marked as secret (`ExcludeClipboardContentFromMonitorProcessing`,
+  `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory = 0`) are never read.
+- Terminal windows (`WindowsTerminal.exe`, `pwsh.exe`, `powershell.exe`, `cmd.exe`, etc.)
+  always use clipboard-safe mode instead of typing over the terminal.
+- `llama-server.exe` is attached to a Win32 Job Object so it shuts down automatically when
+  `proofread.exe` exits.
+
+## Minimal legacy script
+
+The older clipboard-only Python script without a popup is still available as
+`py contrib\windows\proofread_windows.py` (requires Python 3.11+ and Ollama).

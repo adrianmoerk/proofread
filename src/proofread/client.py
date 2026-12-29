@@ -215,7 +215,7 @@ def _check_listener(ep: EndpointConfig, sock: socket.socket) -> None:
     read the text and the key anyway.
     """
     host, port = sock.getpeername()[:2]
-    if not ep.backend_file or not (host.startswith("127.") or host == "::1"):
+    if not ep.backend_file or not hasattr(os, "getuid") or not (host.startswith("127.") or host == "::1"):
         return
     trusted = {0, os.getuid()}
     try:
