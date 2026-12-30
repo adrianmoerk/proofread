@@ -17,7 +17,7 @@ from proofread import desktop_cli
 from proofread.desktop import clipboard as clipboard_module
 from proofread.desktop.clipboard import Snapshot, WlClipboard, Xclip, Xsel
 from proofread.diff_guard import Hunk, ProofreadPlan, apply_hunks
-from proofread.html_preserve import MAX_HTML_CHARS, corrected_html, hunks_between, patch_html_with_hunks
+from proofread.html_preserve import MAX_HTML_CHARS, corrected_html, hunks_between, patch_html_with_hunks, with_list_markers
 from proofread.review import Checked
 from tests import test_desktop
 from tests.fake_desktop import TEXT_TYPES, FakeDesktop, text_entry
@@ -53,6 +53,10 @@ class PatchTests(unittest.TestCase):
                     source, f"{one}eins\n{two}zwo drei\n", f"{one}Eins\n{two}zwei drei\n", expected
                 )
         self.assert_patched(source, "* eins\n* zwo drei", "- eins\n* zwo drei", None)  # the marker isn't in the HTML
+
+    def test_a_number_that_looks_like_the_marker(self) -> None:
+        self.assert_patched("<ol><li>1 ei</li></ol>", "1. 1 ei", "1. 1 Ei", "<ol><li>1 Ei</li></ol>")
+        self.assert_patched("<ul><li>- ei</li></ul>", "- ei", "- Ei", "<ul><li>- Ei</li></ul>")
 
     def test_outlook(self) -> None:
         source = (
@@ -190,6 +194,46 @@ def run_tool(state: FakeDesktop, argv: list[str], **options: object) -> object:
     return subprocess.CompletedProcess(argv, 0)
 
 
+class ListMarkerTests(unittest.TestCase):
+    """The plain text is what Firefox 162 copies: a list only keeps its indentation there."""
+
+    def assert_marked(self, source: str, plain: str, expected: str) -> None:
+        with self.subTest(source):
+            self.assertEqual(with_list_markers(source, plain), expected)
+
+    def test_markers_come_from_the_html(self) -> None:
+        for source, plain, expected in (
+            ("<div>hi,</div><ul><li>a</li><li>b</li></ul>", "hi,\n\n    a\n    b", "hi,\n\n    - a\n    - b"),
+            ("<ul style='list-style-type: \"- \";'><li>a</li></ul>", "    a", "    - a"),
+            ("<ol start=3><li>a</li><li>1 b</li></ol>", "    a\n    1 b", "    3. a\n    4. 1 b"),
+            ("<ol><li>a</li><li value=7>b</li><li>c</li></ol>", "    a\n    b\n    c", "    1. a\n    7. b\n    8. c"),
+            (
+                "<ul><li>a<ol><li>b</li></ol></li><li>c<br>d</li></ul>",
+                "    a\n        b\n    c\n    d",
+                "    - a\n        1. b\n    - c\n    d",
+            ),
+            ("<ul><li>a</li><li><br></li></ul><p>b</p>", "    a\n\nb", "    - a\n\nb"),
+            ("<ul><li>a</li><li>b</li></ul>", "    a\r\n    b", "    - a\r\n    - b"),
+        ):
+            self.assert_marked(source, plain, expected)
+
+    def test_the_first_item_may_be_the_rest_of_one(self) -> None:
+        self.assert_marked("<li>kaufen</li><li>eier</li>", "kaufen\neier", "kaufen\n- eier")
+
+    def test_nothing_is_added_twice_or_where_there_was_none(self) -> None:
+        for source, plain in (
+            ("<ul><li>a</li><li>b</li></ul>", "  * a\n  * b"),
+            ("<ol><li>a</li></ol>", " 1. a"),
+            ("<ul><li>- a</li></ul>", "    - a"),
+            ("<ul style='list-style: none'><li>a</li></ul>", "    a"),
+            ("<ul><li style='list-style-type:none'>a</li></ul>", "    a"),
+            ("<div>- a</div>", "- a"),
+            ("<ul><li>a</li></ul>", "was anderes"),
+            ("", "a"),
+        ):
+            self.assert_marked(source, plain, plain)
+
+
 class HtmlDesktopTests(test_desktop.DesktopTestCase):
     HTML = "<b>hallo</b> welt"
     PATCHED = "<b>Hallo</b>, Welt."
@@ -232,6 +276,23 @@ class HtmlDesktopTests(test_desktop.DesktopTestCase):
                 self.assertEqual(fake.content, test_desktop.NEW)
                 self.assertNotIn("text/html", fake.pasted["types"])
                 self.assertEqual(fake.clipboard, text_entry("alt"))
+
+    def test_a_list_keeps_its_markers_in_plain_text(self) -> None:
+        source = "<div>Eins. Zwei:</div><ul><li>milch</li><li>eier</li></ul>"
+        fixed = "Eins. Zwei:\n\n    - Milch\n    - Eier"
+        copied = "Eins. Zwei:\n\n    milch\n    eier"
+        # A paragraph break can't be put into the HTML, so the app gets plain text.
+        for answer, html in ((fixed, True), (fixed.replace(". ", ".\n\n"), False)):
+            for kept_focus in (True, False):  # False: the text is copied once more, and compared
+                with self.subTest(html=html, kept_focus=kept_focus):
+                    fake = self.fake("niri", formatted=source, selection=copied, content=copied)
+                    code, popup = self.check("--mode", "both", answer=answer, kept_focus=kept_focus)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(popup.call_args[0][0], "Eins. Zwei:\n\n    - milch\n    - eier")
+                    self.assertEqual((fake.content, "html" in fake.pasted), (answer, html))
+                    if html:
+                        expected = source.replace("milch", "Milch").replace("eier", "Eier")
+                        self.assertEqual(fake.pasted["html"], expected)
 
     def test_a_terminal_only_gets_plain_text(self) -> None:
         fake = self.fake("sway", windows=self.TERMINAL)

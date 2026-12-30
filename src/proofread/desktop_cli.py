@@ -11,7 +11,7 @@ into paragraphs, and always show the popup.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import os
 from pathlib import Path
@@ -29,7 +29,7 @@ from .desktop.keys import Typer
 from .desktop.run import notify
 from .desktop.windows import Window
 from .diff_guard import ProofreadPlan
-from .html_preserve import corrected_html
+from .html_preserve import corrected_html, with_list_markers
 from .messages import error_text
 from .popup import preload_gtk, preset_loaders, run_gtk_popup
 from .review import Checked, Loader, add_format_loader, check_loader, format_loader, proofread_and_format_loader
@@ -54,6 +54,12 @@ class Captured:
     why_not: str = ""
     # The same text with its formatting, if the app offers that and it may be pasted there.
     html: str = ""
+    # What the app copied, if `text` has list markers that were missing there.
+    copied: str = ""
+
+    def with_list_markers(self) -> Captured:
+        text = with_list_markers(self.html, self.text)
+        return self if text == self.text else replace(self, text=text, copied=self.text)
 
 
 def _choose_typer(cfg: ProofreadConfig, desktop: Desktop, win: Window) -> tuple[Typer | None, str]:
@@ -394,7 +400,7 @@ class _Job:
             now, _why = _copy_by_keys(desktop, win, self.mode, typer)
             if _is_elsewhere(desktop, win):
                 return only_copy(*elsewhere)
-            if not _is_same(now, self.captured.text):
+            if not _is_same(now, self.captured.copied or self.captured.text):
                 self.deselect()
                 return only_copy(*changed)
 
@@ -562,7 +568,7 @@ def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> 
         guard.armed = typer is not None and mode != "clipboard"
         captured = capture_text(
             desktop, win, mode, typer, settle_ms=args.settle_ms, while_settling=None if quick else preload_gtk
-        )
+        ).with_list_markers()
         if captured.touched:
             guard.restore()
         guard.armed = False

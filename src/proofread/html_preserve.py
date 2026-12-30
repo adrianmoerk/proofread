@@ -37,8 +37,9 @@ _BREAKING_TAGS = frozenset(
 _INLINE_TAGS = frozenset(
     "a abbr b big cite code del dfn em font i ins kbd mark q s samp small span strike strong sub sup tt u var".split()
 )
-# What browsers write in front of a list item in plain text. The HTML only has the <li>.
+# What some apps write in front of a list item in plain text. The HTML only has the <li>.
 _LIST_MARKER_RE = re.compile(r"(?:[*•◦▪‣·○■-]|\d{1,4}[.)])(?=\s)")
+_LIST_STYLE_RE = re.compile(r"(?:^|;)\s*list-style(?:-type)?\s*:([^;]*)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -59,10 +60,29 @@ class _Gap:
     spaces: list[_Char]
     breaks: bool = False  # a new line, list item or table cell begins
     list_item: bool = False
+    marker: str = ""  # what stands in front of the list item: "-" or "1."
+
+
+@dataclass
+class _List:
+    """A <ul> or <ol> that is still open."""
+
+    number: int | None  # of the next item, None for a list without numbers
+    bare: bool  # shown without markers
 
 
 class _Unclear(Exception):
     """There is no certain answer."""
+
+
+def _number(value: str | None, default: int) -> int:
+    return int(value) if value and re.fullmatch(r"-?[0-9]{1,6}", value.strip()) else default
+
+
+def _is_bare(attrs: dict[str, str | None], default: bool) -> bool:
+    """Whether the style hides the list markers."""
+    styles = _LIST_STYLE_RE.findall(attrs.get("style") or "")
+    return "none" in styles[-1].lower().split() if styles else default
 
 
 class _TextParser(HTMLParser):
@@ -76,6 +96,7 @@ class _TextParser(HTMLParser):
         self._depth = 0
         self._hidden: list[str] = []
         self._ended = False
+        self._lists: list[_List] = []
         self.chars: list[_Char] = []
         self.gaps = [_Gap([])]
         self.feed(source)
@@ -117,16 +138,34 @@ class _TextParser(HTMLParser):
         if tag in _BREAKING_TAGS and not self._hidden and not self._ended:
             self.gaps[-1].breaks = True
 
-    def handle_starttag(self, tag: str, attrs: object) -> None:
+    def _start_item(self, attrs: dict[str, str | None]) -> None:
+        gap = self.gaps[-1]
+        gap.list_item, gap.marker = True, ""
+        if not self._lists:
+            # Only items were copied, not the list around them. The first may be the rest of
+            # an item, or gets pasted into one that still has its marker.
+            gap.marker = "-" if self.chars else ""
+            return
+        current = self._lists[-1]
+        if current.number is not None:
+            current.number = _number(attrs.get("value"), current.number) + 1
+        if not _is_bare(attrs, current.bare):
+            gap.marker = "-" if current.number is None else f"{current.number - 1}."
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._tag(tag)
         if tag in _HIDDEN_TAGS:
             self._hidden.append(tag)
         elif tag in _INLINE_TAGS:
             self._depth += 1
-        elif tag == "li" and not self._hidden:
-            self.gaps[-1].list_item = True
+        elif tag in ("ul", "ol") and not self._hidden:
+            values = dict(attrs)
+            number = _number(values.get("start"), 1) if tag == "ol" else None
+            self._lists.append(_List(number, _is_bare(values, False)))
+        elif tag == "li" and not self._hidden and not self._ended:
+            self._start_item(dict(attrs))
 
-    def handle_startendtag(self, tag: str, attrs: object) -> None:
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # HTML ignores the slash, except in the elements that never have an end.
         self.handle_starttag(tag, attrs)
 
@@ -136,6 +175,10 @@ class _TextParser(HTMLParser):
             del self._hidden[self._hidden.index(tag):]
         elif tag in _INLINE_TAGS:
             self._depth = max(0, self._depth - 1)
+        elif tag in ("li", "ul", "ol") and not self._hidden:
+            self.gaps[-1].marker = ""  # an empty item: what follows is none
+            if tag != "li" and self._lists:
+                self._lists.pop()
 
     def handle_comment(self, data: str) -> None:
         """Only what is between these two comments of Windows and Office gets pasted."""
@@ -169,10 +212,17 @@ def _collapsed(spaces: Sequence[_Char]) -> list[_Char]:
     return shown
 
 
-def _pair(source: str, plain: str) -> list[_Char | None]:
+def _spells(parser: _TextParser, index: int, marker: str) -> bool:
+    """Whether a list marker is a part of the text of the item, as in "<li>- a</li>"."""
+    end = index + len(marker)
+    return "".join(char.text for char in parser.chars[index:end]) == marker and bool(
+        parser.gaps[end].spaces or parser.gaps[end].breaks
+    )
+
+
+def _pair(parser: _TextParser, plain: str) -> list[_Char | None]:
     """For each character of `plain` the one in the HTML. None: whitespace or a list marker
     without a counterpart. Raises _Unclear if the two don't say the same."""
-    parser = _TextParser(source)
     paired: list[_Char | None] = [None] * len(plain)
 
     def pair_gap(gap: _Gap, start: int, end: int, *, inside: bool) -> None:
@@ -195,8 +245,8 @@ def _pair(source: str, plain: str) -> list[_Char | None]:
     for index, char in enumerate(parser.chars):
         gap, start = parser.gaps[index], position
         position = skip_space(position)
-        if gap.list_item and not plain.startswith(char.text, position):
-            if marker := _LIST_MARKER_RE.match(plain, position):
+        if gap.list_item and (marker := _LIST_MARKER_RE.match(plain, position)):
+            if not _spells(parser, index, marker[0]):
                 position = skip_space(marker.end())
         if not plain.startswith(char.text, position):
             raise _Unclear
@@ -255,7 +305,7 @@ def _source_span(paired: Sequence[_Char | None], start: int, end: int, new: str)
 
 
 def _patch(source: str, plain: str, hunks: Iterable[Hunk]) -> str:
-    paired = _pair(source, plain)
+    paired = _pair(_TextParser(source), plain)
     parts: list[str] = []
     applied: list[Hunk] = []
     cursor = plain_cursor = 0
@@ -277,8 +327,37 @@ def _patch(source: str, plain: str, hunks: Iterable[Hunk]) -> str:
         parts += [source[cursor:source_start], html.escape(new, quote=False)]
         cursor = source_end
     patched = "".join([*parts, source[cursor:]])
-    _pair(patched, apply_hunks(plain, applied))
+    _pair(_TextParser(patched), apply_hunks(plain, applied))
     return patched
+
+
+def _is_usable(orig_html: str, orig_plain: str) -> bool:
+    return bool(orig_plain.strip()) and len(orig_html) <= MAX_HTML_CHARS and not orig_html.startswith("Version:")
+
+
+def with_list_markers(orig_html: str, plain: str) -> str:
+    """`plain` with the list markers that only its HTML has, or unchanged if there are none.
+
+    Firefox copies a list as "    a\\n    b". Pasted as plain text, only the indentation
+    would be left of it.
+    """
+    if not _is_usable(orig_html, plain) or "<li" not in orig_html.lower():
+        return plain
+    try:
+        parser = _TextParser(orig_html)
+        paired = _pair(parser, plain)
+    except (_Unclear, AssertionError, ValueError):
+        return plain
+    parts: list[str] = []
+    cursor = end = 0  # what is copied, and the end of the last visible character
+    visible = (i for i, char in enumerate(paired) if char is not None and not char.text.isspace())
+    for position, gap in zip(visible, parser.gaps):
+        has_marker = plain[end:position].strip() or _LIST_MARKER_RE.match(plain, position)
+        if gap.marker and not has_marker:
+            parts += [plain[cursor:position], gap.marker, " "]
+            cursor = position
+        end = position + 1
+    return "".join([*parts, plain[cursor:]])
 
 
 def patch_html_with_hunks(orig_html: str, orig_plain: str, hunks: Iterable[Hunk]) -> str | None:
@@ -287,7 +366,7 @@ def patch_html_with_hunks(orig_html: str, orig_plain: str, hunks: Iterable[Hunk]
     The positions of the hunks refer to `orig_plain`. The raw CF_HTML format of Windows isn't
     accepted: its header contains byte offsets, which would be wrong afterwards.
     """
-    if not orig_plain.strip() or len(orig_html) > MAX_HTML_CHARS or orig_html.startswith("Version:"):
+    if not _is_usable(orig_html, orig_plain):
         return None
     try:
         return _patch(orig_html, orig_plain, hunks)
