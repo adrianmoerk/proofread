@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import sys
+import tempfile
 
 ROOT = Path(SPECPATH).resolve().parents[1]
 SRC = ROOT / "src"
@@ -39,9 +40,7 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data)
 
-# Write after Analysis() so PyInstaller --clean cannot delete the generated icon.
-BUILD_ICON = Path(WORKPATH) / "proofread.ico"
-BUILD_ICON.parent.mkdir(parents=True, exist_ok=True)
+BUILD_ICON = Path(tempfile.gettempdir()) / "proofread-build.ico"
 BUILD_ICON.write_bytes(make_default_ico_bytes())
 
 exe = EXE(
