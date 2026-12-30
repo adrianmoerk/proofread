@@ -10,10 +10,6 @@ sys.path.insert(0, str(SRC))
 
 from proofread.windows.win32 import make_default_ico_bytes
 
-BUILD_ICON = Path(WORKPATH) / "proofread.ico"
-BUILD_ICON.parent.mkdir(parents=True, exist_ok=True)
-BUILD_ICON.write_bytes(make_default_ico_bytes())
-
 a = Analysis(
     [str(ROOT / "packaging" / "windows" / "entry.py")],
     pathex=[str(SRC)],
@@ -42,6 +38,11 @@ a = Analysis(
 )
 
 pyz = PYZ(a.pure, a.zipped_data)
+
+# Write after Analysis() so PyInstaller --clean cannot delete the generated icon.
+BUILD_ICON = Path(WORKPATH) / "proofread.ico"
+BUILD_ICON.parent.mkdir(parents=True, exist_ok=True)
+BUILD_ICON.write_bytes(make_default_ico_bytes())
 
 exe = EXE(
     pyz,
