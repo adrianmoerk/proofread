@@ -266,6 +266,21 @@ class ProofreadClientTest {
     }
 
     @Test
+    fun theIndentationOfAListIsKeptAndNotSent() {
+        onPost = { exchange, request -> exchange.stream(request.text.replace("fehlr", "Fehler")) }
+        for ((text, sent) in listOf(
+            "Liste:\n\n  - ein fehlr\n    - zwei\n \t\n  - ein fehlr\n  - drei\n\n\teins\n\tzwei\n" to
+                listOf("Liste:", "- ein fehlr\n  - zwei", "- ein fehlr\n- drei", "eins\nzwei"),
+            // A first line that is indented more than the others, and an empty line inside.
+            "a\n\n    - eins,\n \n  - ein fehlr" to listOf("a", "- eins,\n \n- ein fehlr"),
+        )) {
+            requests.clear()
+            assertEquals(text.replace("fehlr", "Fehler"), check(text).text)
+            assertEquals(sent, requests.map { it.text })
+        }
+    }
+
+    @Test
     fun codeAndEmptyLinesAreNeverSent() {
         onPost = { exchange, request -> exchange.stream(request.text.replace("fehlr", "Fehler")) }
         val text = "\n  ein fehlr\n\n\n```\nfehlr = 1\n\nfehlr\n```\nnoch ein fehlr \r\n\r\nende\n"

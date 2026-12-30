@@ -17,7 +17,7 @@ from .config import ConfigError, load_config
 from .desktop import DesktopError, detect, open_windows
 from .desktop.windows import Windows
 from .popup import preset_loaders, run_gtk_popup
-from .review import LoadTask, check_loader
+from .review import LoadTask, add_format_loader, check_loader
 
 UNCHANGED = 3
 
@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
             task=task,
             make_loader=preset_loaders(text, cfg),
             current_preset=cfg.prompt_preset,
+            add_format=lambda checked: add_format_loader(checked, cfg),
             ui_language=cfg.ui_language,
         )
     except Exception as exc:

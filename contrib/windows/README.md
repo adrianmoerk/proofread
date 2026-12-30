@@ -30,6 +30,23 @@ Double-click `proofread.exe`. On the first launch, the setup window lets you pic
    - **Ollama** (`http://127.0.0.1:11434/v1`, model `gemma4:e2b`)
    - **LM Studio / Custom OpenAI-compatible server**
 
+### Another model, or Ollama
+
+[`scripts/install-windows.ps1`](../../scripts/install-windows.ps1) sets up Ollama with Gemma 4, or
+downloads the weights for your own `llama-server`. It needs Python 3.11 or newer and a checkout of
+this repository, and asks before each step:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SetupModels -DryRun
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SetupModels
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SetupModels -Backend gguf -Variant e4b
+```
+
+It writes the same `config.json` that `proofread.exe` reads, and keeps the old one as
+`config.json.bak`. With `-Backend gguf` you start `llama-server` yourself, on port 18478, so it
+doesn't get in the way of the one that `proofread.exe` manages (18475). See
+[docs/config.md](../../docs/config.md#guided-model-setup).
+
 ## Shortcuts
 
 | Shortcut | Action |

@@ -1,7 +1,8 @@
 # Desktops
 
 `Super+P` checks the highlighted text, `Super+Shift+P` the whole input field, and
-`Super+Alt+P` corrects the highlighted text [without asking](#quick-apply). All three start
+`Super+Alt+P` corrects the highlighted text [without asking](#quick-apply). With `Ctrl`, it is split into
+[paragraphs](#paragraphs). All of them start
 `proofread-desktop`, which has to do three things that every desktop handles differently:
 copy the text, open the popup, and put the correction back into the same window.
 
@@ -81,6 +82,20 @@ compares. If you have changed it, highlighted something else or switched to anot
 the correction is copied instead. Where the text can't be replaced, the correction is copied
 as well.
 
+## Paragraphs
+
+`Super+Ctrl+P` (`--mode format`) splits the highlighted text into paragraphs.
+`Super+Ctrl+Shift+P` (`--mode both`) corrects it first. Both always open the popup, where each
+new paragraph is a change of its own. The popup of a normal check has a button for it, too:
+`¶`, or the key `f`.
+
+- Only blank lines between two sentences are added, or after a greeting. No word, number or
+  punctuation mark can change, because nothing else of the model's answer is used.
+- Lists, code blocks, quotes, tables, headings and indented lines stay as they are.
+- A paragraph with less than 150 characters or three sentences is never split. If the whole
+  text is that short, the model isn't even asked, and the popup has no button for it.
+- `--mode both` asks the model twice, so it takes about twice as long.
+
 ## Passwords
 
 - Windows of common password managers are never read, and neither are those in
@@ -128,7 +143,7 @@ You have to add the shortcuts in System Settings:
 2. Enter `proofread-desktop --mode selection --settle-ms 200` and give it `Meta+P`.
 3. `Meta+P` switches displays by default. Choose *Reassign* when Plasma asks.
 4. Do the same with `--mode field` and `Meta+Shift+P`, and with `--mode quick` and
-   `Meta+Alt+P`.
+   `Meta+Alt+P`, `--mode format` and `Meta+Ctrl+P`, `--mode both` and `Meta+Ctrl+Shift+P`.
 
 There is no command for this, because on Wayland the shortcuts live inside KWin. It reads
 their file only at login and may write over changes.

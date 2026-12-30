@@ -138,13 +138,24 @@ class ParagraphCache(private val size: Int = 256) {
 internal class TextPart(val text: String, val isParagraph: Boolean) {
     var answer: Completion? = null
 
-    val body: String get() = text.pyStrip()
+    /** The indentation that all lines share. Without it, "  - a\n  - b" is still a flat list. */
+    private val margin: String = text.split("\n").filterNot { it.isPyBlank() }
+        .map { line -> line.takeWhile { it == ' ' || it == '\t' } }
+        .reduceOrNull { a, b -> a.commonPrefixWith(b) }.orEmpty()
+
+    val body: String
+        get() = text.split("\n").joinToString("\n") { if (it.isPyBlank()) it else it.removePrefix(margin) }.pyStrip()
 
     /** Models drop the space around a text, so it always comes from the original. */
     val result: String
         get() = answer?.let {
-            text.takeWhile { c -> c.isPySpace() } + it.text + text.takeLastWhile { c -> c.isPySpace() }
+            text.takeWhile { c -> c.isPySpace() } + indented(it.text) + text.takeLastWhile { c -> c.isPySpace() }
         } ?: text
+
+    /** The answer to [body] with the indentation of the original, except for the first line. */
+    private fun indented(answer: String): String = answer.split("\n")
+        .mapIndexed { index, line -> if (index == 0 || line.isPyBlank()) line else margin + line }
+        .joinToString("\n")
 }
 
 // A line that opens or closes a code block.

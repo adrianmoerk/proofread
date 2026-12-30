@@ -23,6 +23,8 @@ and plain English. The popup speaks German or English, like your system or as yo
   Afterwards your clipboard holds what it held before.
 - **In a hurry?** `Super+Alt+P` corrects the highlighted text without asking. The popup only
   opens if there is something to decide.
+- **A wall of text?** `Super+Ctrl+P` splits it into paragraphs without changing a word, and
+  `Super+Ctrl+Shift+P` corrects it as well.
 - **You decide.** Every change can be switched on and off, with the mouse or the keyboard.
 - **It doesn't rewrite you.** A check that doesn't depend on the model compares both texts
   word by word. Changes in wording, numbers, links, paths and code start switched off.
@@ -115,6 +117,25 @@ truth about your computer, and [docs/hardware.md](docs/hardware.md) has the deta
 
 ## Install
 
+### Setup by OS
+
+The app needs a model on your computer. `proofread setup-models` sets one up: with Ollama, or
+as a checked download for `llama-server` (`--backend gguf`). It asks before it installs,
+downloads or writes anything, and `--dry-run` only shows the steps. `--variant e4b` takes the
+larger Gemma 4 E4B (4.2 GB) in place of E2B (2.6 GB, both as GGUF). The scripts below run it from
+a checkout of this repository and need Python 3.11.
+
+| | App | Model |
+| --- | --- | --- |
+| **Windows** | portable [`proofread.exe`](contrib/windows/README.md), which can also load E2B itself | `powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SetupModels` |
+| **Debian, Ubuntu** | [`./scripts/install-linux.sh`](#arch-fedora-debian-ubuntu), which also offers a model | `./scripts/setup-models.sh` for Ollama's installation, E4B or only the weights |
+| **Other Linux** | [`./scripts/install-linux.sh`](#arch-fedora-debian-ubuntu) on Arch and Fedora | `./scripts/setup-models.sh` |
+| **macOS** | only the command line, no popup: `PYTHONPATH=src python3 -m proofread "das ist ein tset"` | `./scripts/setup-models.sh`, with Homebrew's Ollama or `--backend gguf` |
+| **NixOS** | [both modules](#nixos) | included: `services.proofread-llm`, or [the model in the Nix store](docs/nixos.md#the-model-in-the-nix-store) |
+
+With `--backend gguf` you start `llama-server` yourself, on port 18478; the script prints the
+command. [docs/config.md](docs/config.md#guided-model-setup) has the options.
+
 ### NixOS
 
 Add the flake with both modules. The first one runs the model, the second one is the popup:
@@ -158,6 +179,11 @@ programs.proofread = {
 Rebuild, then **log out and in once**. The model (2.6 GB) is downloaded in the background;
 `proofread-llm-status` shows how far it is. More in [docs/nixos.md](docs/nixos.md).
 
+If the rebuild itself should fetch the model, there is a second, optional module,
+`nixosModules.local-model`, and the packages `gemma-4-e2b-model` and `gemma-4-e4b-model`. It uses
+port 18478 and leaves `services.proofread-llm` (18475) alone, see
+[docs/nixos.md](docs/nixos.md#the-model-in-the-nix-store).
+
 ### Arch, Fedora, Debian, Ubuntu
 
 ```sh
@@ -181,6 +207,7 @@ Install only the app, then tell it where the server is:
 ```sh
 ./scripts/install-linux.sh --backend none
 
+proofread setup-models                                                 # installs Ollama and its model, if you agree
 proofread setup --endpoint ollama                                      # with: ollama pull gemma4:e2b
 proofread setup --endpoint http://127.0.0.1:1234/v1 --model MODEL-NAME # LM Studio
 proofread setup                                                        # asks for everything
@@ -206,6 +233,8 @@ With `--apply` it adds that for you and keeps a copy of your old settings.
 | `Super+P` | review the highlighted text |
 | `Super+Shift+P` | review the whole text field |
 | `Super+Alt+P` | correct the highlighted text at once |
+| `Super+Ctrl+P` | split the highlighted text into paragraphs |
+| `Super+Ctrl+Shift+P` | correct the highlighted text and split it into paragraphs |
 
 | Desktop | How to set them up | Text gets replaced |
 | --- | --- | --- |

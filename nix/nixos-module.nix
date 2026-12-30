@@ -1,4 +1,4 @@
-# The local model server: downloads Gemma 4 E2B once, checks it, and keeps
+# The local model server: downloads Gemma 4 once, checks it, and keeps
 # llama-server running for the popup. Nothing it does leaves this machine.
 {
   config,
@@ -9,7 +9,23 @@
   inherit (lib) mkOption types;
   cfg = config.services.proofread-llm;
   pins = import ./pins.nix;
-  modelBytes = lib.toInt pins.MODEL_BYTES;
+  model =
+    {
+      e2b = {
+        file = pins.MODEL_FILE;
+        url = pins.MODEL_URL;
+        bytes = pins.MODEL_BYTES;
+        sha256 = pins.MODEL_SHA256;
+      };
+      e4b = {
+        file = pins.MODEL_E4B_FILE;
+        url = pins.MODEL_E4B_URL;
+        bytes = pins.MODEL_E4B_BYTES;
+        sha256 = pins.MODEL_E4B_SHA256;
+      };
+    }.${
+      cfg.model
+    };
 
   # The warm-up reads its instruction from here, and its server from the unit.
   warmUpConfig = (pkgs.formats.json {}).generate "proofread-llm-warm-up.json" (
@@ -21,8 +37,8 @@
   runDir = "/run/proofread-llm";
   keyFile = "${stateDir}/api-key";
   # By hash, so a new model never gets mixed up with an older download.
-  modelDir = "models/${pins.MODEL_SHA256}";
-  modelPath = "${stateDir}/${modelDir}/${pins.MODEL_FILE}";
+  modelDir = "models/${model.sha256}";
+  modelPath = "${stateDir}/${modelDir}/${model.file}";
 
   # Set by `proofread-llm-off` and checked by both units, because every boot and
   # rebuild starts them again. `systemctl mask` can't help: NixOS owns
@@ -54,7 +70,7 @@
       LLM_JOURNALCTL = "journalctl -u proofread-llm -b";
       LLM_OFF_FILE = offFlag;
       LLM_MODEL = modelPath;
-      LLM_MODEL_BYTES = pins.MODEL_BYTES;
+      LLM_MODEL_BYTES = model.bytes;
       LLM_RUN_DIR = runDir;
     };
     text = builtins.readFile ../scripts/llm-control.sh;
@@ -130,6 +146,18 @@ in {
         What the model runs on: `vulkan` for AMD, Intel and NVIDIA graphics, `cuda` for
         NVIDIA only, or `cpu`, which works everywhere and leaves the graphics memory
         free. If Vulkan doesn't work, the server uses the CPU by itself.
+      '';
+    };
+
+    model = mkOption {
+      type = types.enum [
+        "e2b"
+        "e4b"
+      ];
+      default = "e2b";
+      description = ''
+        Which Gemma 4 to run: `e2b` (2.6 GB), or `e4b` (4.2 GB), which is larger and
+        needs more memory. A model that isn't there yet is downloaded after the rebuild.
       '';
     };
 
@@ -216,6 +244,7 @@ in {
 
     promptPreset = mkOption {
       type = types.enum [
+        "auto"
         "de-en"
         "de"
         "en"
@@ -274,7 +303,7 @@ in {
         # `ready_file`: it would hide the better explanations.
         off_file = offFlag;
         weights_file = modelPath;
-        weights_bytes = modelBytes;
+        weights_bytes = lib.toInt model.bytes;
         backend_file = "${runDir}/backend";
       };
       description = "The entry for `endpoints` in proofread's config.json.";
@@ -304,7 +333,7 @@ in {
     };
 
     # Downloads in the background, so neither a rebuild nor the boot waits for
-    # 2.6 GB, and tries again until there is a connection. Always creates the key
+    # gigabytes, and tries again until there is a connection. Always creates the key
     # before the checked model appears under its final name.
     systemd.services.proofread-llm-fetch = {
       description = "Download and check the proofreading model";
@@ -328,18 +357,18 @@ in {
         fi
         chmod 0640 api-key
 
-        model=${lib.escapeShellArg "${modelDir}/${pins.MODEL_FILE}"}
+        model=${lib.escapeShellArg "${modelDir}/${model.file}"}
         if [ ! -f "$model" ]; then
           mkdir -p ${modelDir}
           chmod 0750 models ${modelDir} # lets the popup show the download progress
-          if [ ! -f "$model.part" ] || [ "$(stat -c %s "$model.part")" -lt ${pins.MODEL_BYTES} ]; then
-            echo "Downloading ${pins.MODEL_FILE} (${pins.MODEL_BYTES} bytes)"
+          if [ ! -f "$model.part" ] || [ "$(stat -c %s "$model.part")" -lt ${model.bytes} ]; then
+            echo "Downloading ${model.file} (${model.bytes} bytes)"
             curl --proto '=https' --proto-redir '=https' \
               --fail --location --silent --show-error --retry 3 \
               --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
-              --continue-at - --output "$model.part" ${lib.escapeShellArg pins.MODEL_URL}
+              --continue-at - --output "$model.part" ${lib.escapeShellArg model.url}
           fi
-          if ! printf '%s  %s\n' ${pins.MODEL_SHA256} "$model.part" | sha256sum --check; then
+          if ! printf '%s  %s\n' ${model.sha256} "$model.part" | sha256sum --check; then
             rm -f "$model.part"
             exit 1
           fi

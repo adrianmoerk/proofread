@@ -105,12 +105,25 @@
       services.proofread-llm = {
         enable = true;
         backend = "cuda";
+        model = "e4b";
         package = pkgs.hello; # must not evaluate the default one
         systemPrompt = "Only commas.";
         threads = 6;
       };
     }
   ];
+  # The optional second module, beside the first one
+  both = extra:
+    nixos [
+      ../local-model-module.nix
+      {
+        services.proofread-llm.enable = true;
+        services.proofread-local-model = {enable = true;} // extra;
+      }
+    ];
+  localModel = both {};
+  localModelArgs = config: lib.splitString " " (builtins.unsafeDiscardStringContext config.systemd.services.proofread-local-model.serviceConfig.ExecStart);
+
   bob = standalone {
     programs.proofread.keybinds = {
       hyprland.enable = true;
@@ -136,6 +149,62 @@
       [false "closed" ["char-drm rw" "char-nvidia* rw"]]
     ];
     "CUDA gets NVIDIA's devices only" = [cuda.systemd.services.proofread-llm.serviceConfig.DeviceAllow ["char-nvidia* rw"]];
+    "the model can be changed" = [
+      (let
+        endpoint = cuda.services.proofread-llm.clientEndpoint;
+        path = cuda.systemd.services.proofread-llm.environment.LLM_MODEL;
+        fetch = cuda.systemd.services.proofread-llm-fetch.script;
+      in [
+        (baseNameOf path)
+        (baseNameOf (dirOf path))
+        (endpoint.weights_file == path)
+        endpoint.weights_bytes
+        (lib.hasInfix "gemma-4-E4B-it-qat-GGUF/resolve/" fetch)
+        (lib.hasInfix "E2B" fetch)
+      ])
+      [
+        "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+        "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3"
+        true
+        4215695776
+        true
+        false
+      ]
+    ];
+    "the local model is optional and leaves the other server alone" = [
+      [
+        (failed localModel)
+        ((nixos [../local-model-module.nix]).systemd.services ? proofread-local-model)
+        localModel.services.proofread-llm.port
+        localModel.services.proofread-local-model.port
+      ]
+      [[] false 18475 18478]
+    ];
+    "the local model comes from the store and only this machine reaches it" = [
+      (let
+        args = localModelArgs localModel;
+        unit = localModel.systemd.services.proofread-local-model.serviceConfig;
+        after = flag: lib.elemAt args (1 + lib.lists.findFirstIndex (arg: arg == flag) null args);
+      in [
+        (lib.hasPrefix "/nix/store/" (after "--model"))
+        (lib.hasSuffix "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf" (after "--model"))
+        (map after ["--host" "--port" "--ctx-size"])
+        (lib.elem "--threads" args)
+        [unit.IPAddressDeny unit.IPAddressAllow unit.DynamicUser]
+      ])
+      [true true ["127.0.0.1" "18478" "4096"] false ["any" ["localhost"] true]]
+    ];
+    "the local model can be changed" = [
+      (let
+        args = localModelArgs (both {
+          model = "e4b";
+          port = 18999;
+          contextSize = 8192;
+          threads = 6;
+        });
+      in [(lib.any (lib.hasSuffix "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf") args) (lib.all (arg: lib.elem arg args) ["18999" "8192" "--threads" "6"])])
+      [true true]
+    ];
     "threads are only set on request" = [
       [(server.environment ? LLM_THREADS) cuda.systemd.services.proofread-llm.environment.LLM_THREADS]
       [false "6"]

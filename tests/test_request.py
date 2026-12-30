@@ -28,8 +28,8 @@ from proofread.client import (
 )
 from proofread.config import EndpointConfig, ProofreadConfig, load_config
 from proofread.messages import error_text
-from proofread.prompts import PRESETS
-from proofread.review import LoadTask, build_streaming_plan, check_loader, format_meta, format_model
+from proofread.prompts import FORMAT, PRESETS
+from proofread.review import LoadTask, build_streaming_plan, check_loader, format_loader, format_meta, format_model
 from tests.stub_server import StubServer
 
 
@@ -59,6 +59,22 @@ class RequestTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             bench.run_bench(config, rounds=1)
         self.assertEqual({r["messages"][0]["content"] for r in self.stub.requests}, {"Nur Kommas."})
+
+    def test_auto_sends_the_instruction_of_the_language(self) -> None:
+        config = self.stub.config(prompt_preset="auto")
+        client.clear_cache()
+        texts = ("this is the text", "das ist der Text", "ich hab den branch gemerged")
+        for text in texts:
+            proofread_with_fallback(text, config)
+        # One instruction for the whole text, also if a paragraph alone says something else.
+        proofread_with_fallback("this is the text\n\ndas ist der Text", config)
+        sent = [request["messages"][0]["content"] for request in self.stub.requests]
+        self.assertEqual(sent, [PRESETS[name] for name in ("en", "de", "de-en", "de-en", "de-en")])
+
+    def test_auto_leaves_the_instruction_for_paragraphs_alone(self) -> None:
+        text = "This is the first sentence of it. " * 12
+        format_loader(text, self.stub.config(prompt_preset="auto"))(CancelToken(), lambda _progress: None)
+        self.assertEqual({request["messages"][0]["content"] for request in self.stub.requests}, {FORMAT})
 
     def test_servers_that_reject_unknown_parameters_get_simpler_requests(self) -> None:
         for rejected, sent in (((), 1), (("reasoning_effort",), 2), (("chat_template_kwargs",), 3), (("cache_prompt",), 3)):
@@ -101,6 +117,7 @@ class RequestTests(unittest.TestCase):
             (f"invalid request: {text}", 400, "http", 1),
             ("Unrecognized request argument supplied: cache_prompt", 400, "http", 3),
             ("model does not support thinking", 400, "http", 3),
+            ('invalid think value: "none" (must be "high", "medium", "low", true, or false)', 400, "http", 3),
             ("unknown parameter", 500, "http", 1),
         ):
             self.stub.requests.clear()
@@ -287,6 +304,18 @@ class ParagraphTests(unittest.TestCase):
                 parts = client.split_paragraphs(text)
                 self.assertEqual("".join(part.text for part in parts), text)
                 self.assertEqual([part.body for part in parts if part.is_paragraph], paragraphs)
+
+    def test_the_indentation_of_a_list_is_kept_and_not_sent(self) -> None:
+        text = "Liste:\n\n  - ein fehlr\n    - zwei\n \t\n  - ein fehlr\n  - drei\n\n\teins\n\tzwei\n"
+        self.assertEqual(self.check(text).text, text.replace("fehlr", "Fehler"))
+        self.assertEqual(
+            self.stub.texts, ["Liste:", "- ein fehlr\n  - zwei", "- ein fehlr\n- drei", "eins\nzwei"]
+        )
+        # A first line that is indented more than the others, and an empty line inside.
+        self.stub.requests.clear()
+        text = "a\n\n    - eins,\n \n  - ein fehlr"
+        self.assertEqual(self.check(text).text, text.replace("fehlr", "Fehler"))
+        self.assertEqual(self.stub.texts, ["a", "- eins,\n \n- ein fehlr"])
 
     def test_code_and_empty_lines_are_never_sent(self) -> None:
         text = "\n  ein fehlr\n\n\n```\nfehlr = 1\n\nfehlr\n```\nnoch ein fehlr \r\n\r\nende\n"

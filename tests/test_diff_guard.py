@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 import unicodedata
 import unittest
@@ -451,6 +452,122 @@ class ValidFixTests(GuardTestCase):
                 self.assert_applied(orig, model)
         self.assert_held("siehe https://example.com/a dann", "siehe https://example.com/a. dann", "protected")
         self.assert_held("siehe https://example.com/a", "siehe https://example.com/a/", "protected")
+
+
+class ListTests(GuardTestCase):
+    def assert_result(self, orig: str, model: str, expected: str) -> None:
+        self.assertEqual(build_plan(orig, model).apply(), expected)
+
+    def test_a_list_turned_into_prose_stays_a_list(self) -> None:
+        for orig, model, expected in (
+            ("- point 1\n- point 2", "Point 1, point 2.", "- Point 1\n- point 2."),
+            ("- point 1\n- point 2", "- Point 1, - Point 2", "- Point 1\n- Point 2"),
+            ("- point 1.\n- point 2", "- Point 1, - Point 2", "- Point 1.\n- Point 2"),
+            ("- point 1\n- point 2", "Point 1\nPoint 2", "- Point 1\n- Point 2"),
+            ("- point 1\n- point 2", "1. Point 1\n2. Point 2", "- Point 1\n- Point 2"),
+            ("hallo anna\n- milch\n- brot\ndanke", "Hallo Anna,\n\n* Milch\n* Brot\n\nDanke",
+             "Hallo Anna\n- Milch\n- Brot\nDanke"),
+        ):  # fmt: skip
+            with self.subTest(model=model):
+                self.assert_result(orig, model, expected)
+
+    def test_markers_and_indentation_are_held(self) -> None:
+        for orig, model in (
+            ("- eins\n- zwei", "– eins\n— zwei"),
+            ("– eins", "eins"),
+            ("* eins", "- eins"),
+            ("• eins", "eins"),
+            ("- eins", "-  eins"),
+            ("- eins", "- - eins"),
+            ("> - eins", "> eins"),
+            ("1. eins\n2. zwei", "1) eins\n2) zwei"),
+            ("1. eins", "1 eins"),
+            ("1.) eins", "1. eins"),
+            ("(1) eins", "1) eins"),
+            ("1.2. eins", "1.2 eins"),
+            ("a) eins", "A) eins"),
+            ("a) eins", "a. eins"),
+            ("ii) eins", "ii. eins"),
+            ("- [ ] eins", "- [] eins"),
+            ("- [ ] eins", "- eins"),
+            ("- [x] eins", "- [X] eins"),
+            ("- eins\n  - zwei", "- eins\n- zwei"),
+            ("- eins\n- zwei", "- eins\n  - zwei"),
+            ("eins\n    zwei", "eins\nzwei"),
+            ("eins\n\tzwei", "eins\n    zwei"),
+        ):
+            with self.subTest(orig=orig, model=model):
+                self.assert_held(orig, model)
+
+    def test_no_new_markers(self) -> None:
+        for orig, model in (
+            ("eins\nzwei", "- eins\n- zwei"),
+            ("eins\nzwei", "• eins\n• zwei"),
+            ("1 eins\n2 zwei", "1. eins\n2. zwei"),
+            ("eins\nzwei", "  eins\n  zwei"),
+        ):
+            with self.subTest(model=model):
+                self.assert_result("so:\n" + orig, "so:\n" + model, "so:\n" + orig)
+        # The dash alone would be left if the word behind it is replaced too.
+        self.assertFalse(build_plan("so\nfoo", "so\n- völlig").apply().startswith("so\n-"))
+
+    def test_the_text_of_an_item_is_still_corrected(self) -> None:
+        for orig, model in (
+            ("- das haus", "- Das Haus"),
+            ("- https://example.org/a laeuft nich", "- https://example.org/a läuft nicht."),
+            ("- hallo  welt", "- hallo welt"),
+            ("- eins\n- zwei", "- eins,\n- zwei."),
+            ("- hallo", '- "hallo"'),
+            ("- das ist gut , oder", "- Das ist gut, oder?"),
+            ("  - das laeuft garnicht\n    - udn das", "  - Das läuft gar nicht.\n    - Und das."),
+            ("1. das haus\n2. die tuer", "1. Das Haus\n2. Die Tür"),
+            ("a) das haus", "a) Das Haus"),
+            ("- [ ] das haus", "- [ ] Das Haus"),
+            ("- eins \n- zwei", "- eins\n- zwei"),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_applied(orig, model)
+
+    def test_prose_is_no_list(self) -> None:
+        for orig, model in (
+            ("hallo  welt", "hallo welt"),
+            ("z.b. morgen", "z. B. morgen"),
+            ("z. b. morgen", "z. B. morgen"),
+            ("Dr Mueller kommt", "Dr. Müller kommt"),
+            ("gut\nDr. mueller kommt", "Gut.\nDr. Müller kommt."),
+            ("es waren\n5", "Es waren\n5."),
+            ("das ist gut - oder", "Das ist gut – oder?"),
+            ("hallo welt", "(hallo) „welt“"),
+            ("hallo anna\nich komme", "Hallo Anna,\nich komme."),
+        ):
+            with self.subTest(orig=orig):
+                self.assert_applied(orig, model)
+        self.assert_held("-5 Grad", "5 Grad", "protected")
+        # Without a list, punctuation at a line break the model removed is still welcome.
+        self.assert_result("das war gut\nbis dann", "Das war gut. Bis dann.", "Das war gut.\nBis dann.")
+
+    def test_reformatted_lists_are_no_rewording(self) -> None:
+        plan = build_plan("- rote milch\n- altes brot\n- neues bier", "rote milch\naltes brot\nneues bier")
+        self.assertFalse(plan.suspicious)
+
+    def test_random_changes_never_break_a_list(self) -> None:
+        rnd = random.Random(11)
+        markers = ["- ", "* ", "• ", "– ", "1. ", "2) ", "a) ", "- [ ] ", "  - ", "    ", "> - ", ""]
+        words = ["haus", "laeuft", "gut", "das", "druck", "platte", "z. B."]
+        noise = [*markers, "\n", " ", "  ", ", ", ".", "-", "–", ")", "Haus", "\n\n", "1"]
+        line_start = re.compile(r"[ >]*(?:[-*•–] |\d[.)] |a\) )?(?:\[ \] )?")
+        for _ in range(3000):
+            orig = "\n".join(rnd.choice(markers) + " ".join(rnd.sample(words, 3)) for _ in range(4))
+            tokens = [t.text for t in tokenize(orig)]
+            for _ in range(rnd.randint(1, 5)):
+                at = rnd.randrange(len(tokens))
+                tokens[at : at + rnd.randint(0, 2)] = rnd.choices(noise, k=rnd.randint(0, 1))
+            result = build_plan(orig, "".join(tokens)).apply()
+            self.assertEqual(
+                [line_start.match(line)[0] for line in result.split("\n")],
+                [line_start.match(line)[0] for line in orig.split("\n")],
+                (orig, "".join(tokens), result),
+            )
 
 
 class GroupTests(GuardTestCase):

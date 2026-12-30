@@ -38,14 +38,15 @@ the `ID_LIKE` in their `/etc/os-release`. On all others it lists what you need.
      [`scripts/pins.env`](../scripts/pins.env). An interrupted download continues the next
      time.
    - **Ollama** (`--backend ollama`), if it is installed already. The script pulls
-     `gemma4:e2b`.
+     `gemma4:e2b`. `./scripts/setup-models.sh` can install Ollama too, and set up the larger
+     E4B, see [config.md](config.md#guided-model-setup).
    - **none** (`--backend none`): you enter a server in `config.json`, see
      [config.md](config.md).
 5. **Config:** puts that server at the front of `~/.config/proofread/config.json`. Your
    other settings stay, and the old file is kept as `config.json.bak`. Only you can read
    the two, because they can contain API keys.
-6. **Keybinds:** runs `proofread setup-keybinds --apply` for Super+P, Super+Shift+P and
-   Super+Alt+P.
+6. **Keybinds:** runs `proofread setup-keybinds --apply` for Super+P and the
+   [other shortcuts](../README.md#shortcuts).
 7. **Extras,** each after a question:
    - **Test:** corrects one sentence, so that you see whether it works. Not offered with
      `--backend none` or while the server is switched off.

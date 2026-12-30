@@ -106,6 +106,34 @@ foobr
 Upper and lower case don't matter: `foobr` also covers `Foobr`. Each form of a word needs a line
 of its own. The file stays on your computer, and the model isn't told about it.
 
+## Guided model setup
+
+```sh
+proofread setup-models --dry-run                    # only shows the steps
+proofread setup-models                              # Ollama with gemma4:e2b
+proofread setup-models --backend gguf --variant e4b # the weights for llama-server
+```
+
+It asks before it installs, downloads or writes anything. Without a terminal the answer is no,
+unless you pass `--yes`.
+
+| Option | Meaning |
+| --- | --- |
+| `--backend ollama` | the default. Offers to install Ollama (`winget`, Homebrew or Ollama's own script; on NixOS it only shows the option) and to pull the model. |
+| `--backend gguf` | downloads the weights that [`scripts/pins.env`](../scripts/pins.env) names, continues an interrupted download, checks the SHA-256, and prints the `llama-server` command for `127.0.0.1:18478`. You start that server yourself. |
+| `--variant e2b`, `e4b` | the size of Gemma 4, for both backends |
+| `--model NAME` | another model of Ollama |
+| `--gguf-dir DIR` | by default `%LOCALAPPDATA%\proofread\models`, `~/Library/Application Support/proofread/models` or `$XDG_DATA_HOME/proofread/models` |
+| `--config FILE`, `--no-config` | another `config.json`, or none |
+
+The new server becomes the first of the `endpoints`. Your other servers stay behind it as
+fallbacks, all other settings stay too, and the old file is kept as `config.json.bak`. A
+`config.json` from Home Manager is left alone. The exit code is `0` when everything is done, `1` if
+steps are left, and `2` after an error.
+
+From a checkout, [`scripts/setup-models.sh`](../scripts/setup-models.sh) (Linux, macOS) and
+[`scripts/install-windows.ps1`](../scripts/install-windows.ps1) with `-SetupModels` do the same.
+
 ## Servers
 
 Any server with an OpenAI-compatible `/v1/chat/completions` works. With several entries,
@@ -121,7 +149,7 @@ that is.
 | `api_key_file` | – | a file that contains only the key |
 | `timeout_s` | `20` | how long the server may stay silent. Long answers may take longer. |
 | `health_timeout_s` | `0.6` | how long the check may take. Raise it for servers on the internet. |
-| `disable_thinking` | `true` | ask the model not to think first, which would take seconds |
+| `disable_thinking` | `true` | ask the model not to think first, which would take seconds, see [below](#thinking) |
 | `on_demand` | `false` | the server starts with the first request, so never wake it just to check it. `timeout_s` is then `45` by default. |
 | `ready_file` | – | for `on_demand`: send nothing before this file exists |
 
@@ -178,6 +206,9 @@ Ollama unloads a model after a few idle minutes, so the first check after a brea
 longer. `OLLAMA_KEEP_ALIVE=-1` in the environment of the Ollama server keeps it loaded. If
 the popup reports a timeout, raise `timeout_s`.
 
+`proofread` needs a context of 4096 tokens. Ollama takes more on large graphics cards, which only
+costs memory here. `OLLAMA_CONTEXT_LENGTH=4096` in the server's environment sets it.
+
 ### LM Studio
 
 Start the server in LM Studio, load a model, and use the name that
@@ -216,6 +247,30 @@ redirects aren't followed and proxy settings are ignored.
 `proofread` sends a few extra parameters that save time with llama-server, vLLM and
 Ollama. If a server rejects them, it asks again without them.
 
+### Thinking
+
+Many models can think before they answer. For corrections that only costs time, and the thoughts
+count towards the length limit of the answer. With `disable_thinking` (the default), each request
+therefore has two switches, because no single one works everywhere:
+
+| | `"reasoning_effort": "none"` | `"chat_template_kwargs": {"enable_thinking": false}` |
+| --- | --- | --- |
+| **Ollama** | turns thinking off, from 0.12.4 on | ignored, without an error |
+| **llama-server** | turns thinking off in current versions | turns thinking off |
+| **vLLM** | turns thinking off in current versions | turns thinking off |
+
+- Ollama's own switch, `"think": false`, belongs to its `/api/chat`. `proofread` only uses
+  `/v1/chat/completions`, which every server has, and there `reasoning_effort` is translated to it.
+- A server that rejects a parameter is asked again, first without `reasoning_effort`, then without
+  any extras. Thinking may then be on. Ollama 0.12.3 is such a case: it knows
+  `reasoning_effort`, but not `"none"`.
+- Some models can't stop. For GPT-OSS, Ollama turns `"none"` into `"low"`. `proofread` never uses the
+  thoughts as text, but if they use up the limit, it says that the answer was cut off. Choose
+  another model then.
+- Models that can't think accept `"none"` in Ollama.
+- `"disable_thinking": false` sends neither switch, so the server decides. In Ollama, most models
+  that can think then do; Gemma 4 doesn't in current versions.
+
 ## Environment variables
 
 `PROOFREAD_BASE_URL` and those that belong to it replace the servers from the file. All other
@@ -246,8 +301,9 @@ For the zsh widget, `PROOFREAD_POPUP` can name another command than `proofread-p
 
 `proofread-wayland` is another name for `proofread-desktop`.
 
-`proofread-desktop --mode` takes `selection`, `field`, `clipboard` or `quick`, see
-[desktops.md](desktops.md#quick-apply). `proofread-daemon --status` says whether the daemon runs, with
+`proofread-desktop --mode` takes `selection`, `field`, `clipboard`, `quick`, `format` or `both`, see
+[desktops.md](desktops.md#quick-apply). `proofread --format` only splits the text into
+[paragraphs](desktops.md#paragraphs), and `proofread --both` corrects it as well. `proofread-daemon --status` says whether the daemon runs, with
 exit code `0` or `1`, and `--stop` ends it. Its socket is `$XDG_RUNTIME_DIR/proofread-daemon.sock`.
 `proofread-desktop` and `proofread` use the daemon if it runs, and otherwise do the work
 themselves. `proofread-popup`, and so zsh and `:Proofread`, never uses it.

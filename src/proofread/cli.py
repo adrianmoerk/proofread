@@ -11,6 +11,7 @@ import sys
 
 from .bench import run_bench, warm_up
 from .client import (
+    CancelToken,
     CompletionResult,
     ProofreadClientError,
     check_endpoint_health,
@@ -19,15 +20,15 @@ from .client import (
 from .config import ConfigError, EndpointConfig, ProofreadConfig, checked_base_url, config_path, load_config
 from .daemon import send_daemon_request
 from .messages import error_text
-from .review import plan_for
+from .review import format_loader, plan_for, proofread_and_format_loader
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="proofread",
         description="Lokale Schreibprüfung für Deutsch und Englisch (stdin -> stdout oder JSON).",
-        epilog="Einrichten: „proofread setup“ (Server, Sprache, Tastenkürzel) und "
-        "„proofread setup-keybinds“ (nur die Tastenkürzel), jeweils mit --help.",
+        epilog="Einrichten: „proofread setup“ (Server, Sprache, Tastenkürzel), „proofread setup-models“ "
+        "(ein lokales Modell laden) und „proofread setup-keybinds“ (nur die Tastenkürzel), jeweils mit --help.",
     )
     p.add_argument("text", nargs="*", help="Zu prüfender Text. Ohne ihn wird stdin gelesen.")
     p.add_argument(
@@ -35,6 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Nur sichere Änderungen anwenden (Groß-/Kleinschreibung, Satzzeichen, Tippfehler). Ist der Standard.",
     )
+    task = p.add_mutually_exclusive_group()
+    task.add_argument(
+        "--format",
+        action="store_true",
+        help="Den Text nur in Absätze gliedern. Es kommen Leerzeilen dazu, die Wörter bleiben, wie sie sind.",
+    )
+    task.add_argument("--both", "--format-too", action="store_true", help="Korrigieren und in Absätze gliedern.")
     p.add_argument("--json", dest="as_json", action="store_true", help="Änderungen und Ergebnis als JSON ausgeben.")
     p.add_argument("--include-rewrites", action="store_true", help="Auch Umformulierungen anwenden.")
     p.add_argument(
@@ -131,15 +139,27 @@ def _proofread(text: str, cfg: ProofreadConfig, args: argparse.Namespace) -> int
         print(f"Fehler: Eingabe zu lang ({len(text)} Zeichen, Limit {cfg.max_input_chars}).", file=sys.stderr)
         return 2
 
-    completion = _ask_daemon(text, args) or proofread_with_fallback(text, cfg)
-    plan = plan_for(text, completion)
+    if args.format or args.both:
+        load = (format_loader if args.format else proofread_and_format_loader)(text, cfg)
+        checked = load(CancelToken(), lambda _progress: None)
+        plan, completion = checked.plan, checked.completion
+        if plan.warning and not args.as_json:  # else nobody would know why there are no paragraphs
+            print(f"Hinweis: {plan.warning}", file=sys.stderr)
+    else:
+        completion = _ask_daemon(text, args) or proofread_with_fallback(text, cfg)
+        plan = plan_for(text, completion)
     if args.include_rewrites and not plan.suspicious:
         for h in plan.hunks:
             if h.reason != "protected":
                 h.enabled = True
     if args.as_json:
-        out = {**plan.to_dict(), "endpoint": completion.endpoint_name, "model": completion.model}
-        if completion.partial:  # "warning" says which part is missing
+        # No answer: the text was too short to ask for paragraphs.
+        out = {
+            **plan.to_dict(),
+            "endpoint": completion.endpoint_name if completion else None,
+            "model": completion.model if completion else None,
+        }
+        if completion and completion.partial:  # "warning" says which part is missing
             out["partial"] = True
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
@@ -149,7 +169,7 @@ def _proofread(text: str, cfg: ProofreadConfig, args: argparse.Namespace) -> int
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("setup", "setup-keybinds"):
+    if argv and argv[0] in ("setup", "setup-models", "setup-keybinds"):
         from . import setup_cli
 
         return setup_cli.main(argv)

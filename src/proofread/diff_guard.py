@@ -141,6 +141,16 @@ _MARKS = r"\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
 _TOKEN_RE = re.compile(rf"\r?\n|\r|[^\S\r\n]+|[^\W_](?:[^\W_]|[{_MARKS}])*|_|[^\s\w]")
 _CLUSTER_RE = re.compile(rf"[\s\S][{_MARKS}]*")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x85\u2028\u2029]")
+# What makes a line part of a list: the indentation, quote marks and bullets, a number or letter
+# ("1.", "1.2.", "1.)", "(a)", "ii)"), and a checkbox. "z. B." and "3.5" are no markers.
+_LINE_START_RE = re.compile(
+    r"[^\S\n]*(?=\S)"
+    r"((?:[>*+•‣◦▪▫●○■□·–—-][^\S\n]*)*"
+    r"(?:(?:\d{1,3}(?:\.\d{1,3})*\.\)?|\(?(?:\d{1,3}|[ivxIVX]{1,5}|[A-Za-z])\))[^\S\n]+)?"
+    r"(?:\[[ xX]\][^\S\n]*)?)"
+)
+# Longer than any indentation and marker.
+_LINE_START_REACH = 200
 _SENTENCE_BREAK_RE = re.compile(r"[\n\r\u2028\u2029]|[.!?…](?=\s)")
 _NEXT_WORD_RE = re.compile(r"[^\S\r\n]*(?:([\r\n]|\Z)|(?<=\s)([^\W\d_]))")
 _SPACE_CHARS = "\u00a0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u202f\u205f\u3000"
@@ -170,7 +180,7 @@ class Hunk:
     orig_end: int
     orig_text: str
     new_text: str
-    kind: str  # "case", "punctuation", "typo", "grammar", "rewrite"
+    kind: str  # "case", "punctuation", "typo", "grammar", "rewrite", "format"
     enabled: bool
     reason: str = ""
     context_before: str = ""
@@ -477,6 +487,19 @@ def _is_line_change(orig_text: str, new_text: str) -> bool:
     return len(_LINE_BREAK_RE.findall(orig_text)) != len(_LINE_BREAK_RE.findall(new_text))
 
 
+def _line_starts(text: str) -> list[str]:
+    """Indentation and list marker of every line. A line of spaces has none."""
+    matches = (_LINE_START_RE.match(line) for line in text.split("\n"))
+    return [m.group(0) if m else "" for m in matches]
+
+
+def _changes_line_start(orig_text: str, new_text: str, start: int, end: int, context: str) -> bool:
+    """Whether an edit adds, removes or changes a list marker or the indentation."""
+    before = context[max(0, start - _LINE_START_REACH) : start].rpartition("\n")[2]
+    after = context[end : end + _LINE_START_REACH].partition("\n")[0]
+    return _line_starts(before + orig_text + after) != _line_starts(before + new_text + after)
+
+
 def _count_negations(text: str) -> int:
     words = [fold_german(w) for w in _words(text)]
     return sum(w in _NEGATIONS or w.startswith("kein") for w in words) + len(
@@ -594,16 +617,22 @@ def classify_edit(
     ):
         return "rewrite", False, "protected"
 
+    is_punct = _is_pure_punct_or_space(orig_text) and _is_pure_punct_or_space(new_text)
+    is_line_change = _is_line_change(orig_text, new_text)
+    if is_punct and not is_line_change and _changes_number(orig_text, new_text, orig_start, orig_end, context):
+        return "rewrite", False, "contains-digits"
+    # Lists stay as they are: no "- " -> "– ", "1." -> "1)" or other indentation.
+    if not is_line_change and _changes_line_start(orig_text, new_text, orig_start, orig_end, context):
+        return "rewrite", False, "newline-change"
+
     if _is_case_only(orig_text, new_text):
         return "case", True, "capitalization"
 
     # Pure punctuation / whitespace adjustments (comma, period, hyphen, quotes).
-    if _is_pure_punct_or_space(orig_text) and _is_pure_punct_or_space(new_text):
+    if is_punct:
         # Do not auto-delete newlines or insert/remove blank lines.
-        if _is_line_change(orig_text, new_text):
+        if is_line_change:
             return "rewrite", False, "newline-change"
-        if _changes_number(orig_text, new_text, orig_start, orig_end, context):
-            return "rewrite", False, "contains-digits"
         # Allow adding/updating punctuation (and space <-> hyphen, spacing after punct).
         if any(ch in PUNCT_CHARS for ch in orig_text) or any(ch in PUNCT_CHARS for ch in new_text):
             return "punctuation", True, "punctuation"
@@ -1002,6 +1031,22 @@ def _group_moved_words(original: str, hunks: Sequence[Hunk]) -> None:
                 end.reason = "moved-word"
 
 
+def _hold_merged_items(original: str, hunks: Sequence[Hunk]) -> None:
+    """Switch off the comma of "- a, - b" if the line break it replaces stays."""
+    for h, following in zip(hunks, hunks[1:]):
+        if (
+            h.enabled
+            and h.kind == "punctuation"
+            and h.orig_end == following.orig_start
+            and following.reason == "newline-change"
+            and following.orig_text.count("\n") > following.new_text.count("\n")
+        ):
+            next_line = original.index("\n", following.orig_start) + 1
+            marker = _LINE_START_RE.match(original, next_line)
+            if marker and marker.group(1):
+                h.kind, h.enabled, h.reason = "rewrite", False, "newline-change"
+
+
 def _look_up_edited_words(edits: Iterable[RawEdit]) -> None:
     """Ask for all words at once. One by one, every word would start hunspell again."""
     words: set[str] = set()
@@ -1071,6 +1116,7 @@ def build_plan(
         )
 
     _group_moved_words(norm_orig, hunks)
+    _hold_merged_items(norm_orig, hunks)
 
     # Sanity guard: flag severe length drift or excessive rewrites.
     suspicious = False
@@ -1088,7 +1134,8 @@ def build_plan(
                 h.enabled = False
     if not suspicious and orig_word_count >= 5:
         rewrite_words = sum(
-            max(1, len(_words(h.orig_text)))
+            # A changed list marker rewords nothing.
+            max(0 if h.reason == "newline-change" else 1, len(_words(h.orig_text)))
             for h in hunks
             if h.kind == "rewrite" and h.reason != "protected"
         )
@@ -1124,3 +1171,236 @@ def apply_hunks(original: str, hunks: Iterable[Hunk]) -> str:
         cursor = h.orig_end
     parts.append(original[cursor:])
     return "".join(parts)
+
+
+# ----- paragraph breaks -----
+
+# Shorter than this, or with fewer sentences, a paragraph stays as it is.
+_MIN_FORMAT_CHARS = 150
+_MIN_FORMAT_SENTENCES = 3
+# Above this share of changed words, the model did something else than what it was asked for.
+_MAX_FORMAT_DRIFT = 0.1
+FORMAT_WARNING = "Keine Absätze gesetzt"
+
+_FENCE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})")
+_HEADING_OR_TABLE_RE = re.compile(r"#{1,6}\s|\||<")
+_GAP_RE = re.compile(r"\s+")
+_BLANK_LINE_RE = re.compile(r"\n[^\S\n]*\n")
+_SENTENCE_STOP_RE = re.compile(r"[.!?…][\"'“”‘’»«)\]*_]*\Z")
+_SMILEY_RE = re.compile(r"(?:\A|\s)[:;]-?[)(DP]+\Z")
+# No sentence ends here, or only if the next word is capitalized.
+_TITLE_RE = re.compile(r"(?<!\w)(?:[^\W\d_]|dr|prof|hr|fr|nr|mr|mrs|ms|vgl)\.\Z", re.IGNORECASE)
+_ABBREVIATION_RE = re.compile(
+    r"(?<!\w)(?:\d{1,2}|ca|bzw|usw|etc|evtl|ggf|inkl|exkl|vs|tel|mio|mrd|bspw|sog|approx|incl)\.\Z", re.IGNORECASE
+)
+_ORDINAL_RE = re.compile(r"(?<!\w)\d{1,2}\.\Z")
+_MONTH_RE = re.compile(
+    r"(?:jan|feb|mär|mar|apr|mai|may|jun|jul|aug|sep|okt|oct|nov|dez|dec)[a-zä]*\b", re.IGNORECASE
+)
+_NAME = r"(?:\s+(?:(?:Dr|Prof|Mr|Mrs|Ms|Hr|Fr)\.|[^\s,.!?;:]+)){1,5}"
+_GREETING_RE = re.compile(
+    r"(?:hallo|hi|hey|hello|dear|moin|servus|liebe[rs]?|sehr\s+geehrte[rsn]?|guten\s+(?:tag|morgen|abend)|"
+    rf"good\s+(?:morning|afternoon|evening))(?:{_NAME})?(?:,\s+(?:liebe[rs]?|sehr\s+geehrte[rsn]?){_NAME})*,",
+    re.IGNORECASE,
+)
+
+
+def _prose_blocks(text: str) -> list[tuple[int, int]]:
+    """Paragraphs without lists, code, quotes, tables, headings and indented lines."""
+    blocks: list[tuple[int, int]] = []
+    fence = ""
+    is_list = False  # the line before is a part of a list
+    start: int | None = None
+    position = end = 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip()
+        fenced = _FENCE_RE.match(line)
+        if fence:
+            prose = False
+            if fenced and fenced[1].startswith(fence) and content.strip() == fenced[1]:
+                fence = ""
+        elif fenced:
+            prose, fence, is_list = False, fenced[1], False
+        elif not content:
+            prose = is_list = False
+        else:
+            marker = _LINE_START_RE.match(content)
+            starts_item = bool(marker and marker[1])
+            indented = content.startswith(("  ", "\t"))
+            goes_on = is_list and (indented or content.lstrip()[:1].islower())
+            prose = not (starts_item or indented or goes_on or _HEADING_OR_TABLE_RE.match(content.lstrip()))
+            is_list = starts_item or goes_on
+        if prose:
+            start = position if start is None else start
+            end = position + len(content)
+        elif start is not None:
+            blocks.append((start, end))
+            start = None
+        position += len(line)
+    if start is not None:
+        blocks.append((start, end))
+    return blocks
+
+
+def _may_end_paragraph(before: str, following: str) -> bool:
+    """Whether a sentence or a greeting ends here. `before` begins with the paragraph, if it is near."""
+    if _SENTENCE_STOP_RE.search(before):
+        if _TITLE_RE.search(before) or (_ORDINAL_RE.search(before) and _MONTH_RE.match(following)):
+            return False
+        return not (following[:1].islower() and _ABBREVIATION_RE.search(before))
+    if _SMILEY_RE.search(before) or unicodedata.category(before.rstrip("\ufe0f\u200d")[-1:] or " ") == "So":
+        return True
+    # "Hey, how are you" is no letter, "Hi Tom, how are you" may be one.
+    return bool(_GREETING_RE.fullmatch(before.lstrip())) and len(before.split()) >= 2
+
+
+def _format_blocks(text: str) -> list[tuple[int, int, list[tuple[int, int]]]]:
+    """(start, end, spaces where a new paragraph may begin) of every block that is long enough."""
+    protected = find_protected_spans(text)
+    blocks = []
+    for start, end in _prose_blocks(text):
+        if end - start < _MIN_FORMAT_CHARS:
+            continue
+        gaps = [
+            gap.span()
+            for gap in _GAP_RE.finditer(text, start, end)
+            if gap.start() > start
+            and _may_end_paragraph(text[max(start, gap.start() - _LINE_START_REACH) : gap.start()], text[gap.end() : end][:20])
+            and not any(s < gap.end() and gap.start() < e for s, e, _tag in protected)
+        ]
+        if len(gaps) >= _MIN_FORMAT_SENTENCES - 1:
+            blocks.append((start, end, gaps))
+    return blocks
+
+
+def format_material(text: str) -> str:
+    """The parts of a text that may need paragraph breaks. Empty: there is nothing to ask the model."""
+    text = text.replace("\r\n", "\n")
+    return "\n\n".join(text[start:end] for start, end, _gaps in _format_blocks(text))
+
+
+def build_format_plan(original: str, raw_model_output: str) -> ProofreadPlan:
+    """Take over the blank lines of a model's answer, and nothing else of it.
+
+    Every hunk replaces the space between two sentences of `original` with a blank line, so
+    whatever the model did to the words can't get into the result. A blank line only counts
+    if the words on both sides of it are the ones of the original.
+    """
+    original = original.replace("\r\n", "\n")
+    answer = raw_model_output.replace("\r\n", "\n")
+    blocks = _format_blocks(original)
+    if not blocks:
+        return ProofreadPlan(original=original, model_output=original, hunks=[])
+
+    old = [token for token in tokenize(original) if token.kind == "WORD"]
+    new = [token for token in tokenize(answer) if token.kind == "WORD"]
+    partner: dict[int, int] = {}
+    old_keys, new_keys = [fold_german(t.text) for t in old], [fold_german(t.text) for t in new]
+    for tag, i1, i2, j1, _j2 in _align_keys(old_keys, new_keys, 0, len(old), 0, len(new)):
+        if tag == "equal":
+            partner.update(zip(range(i1, i2), range(j1, j1 + i2 - i1)))
+
+    sent = [i for i, word in enumerate(old) if any(start <= word.start < end for start, end, _gaps in blocks)]
+    changed = max(sum(i not in partner for i in sent), len(new) - len(partner))
+    if changed > max(2, _MAX_FORMAT_DRIFT * len(sent)):
+        reason = "Das Modell hat den Text verändert, statt ihn nur zu gliedern." if new else "Leere Antwort vom Modell."
+        return ProofreadPlan(
+            original=original, model_output=answer, hunks=[], suspicious=True, warning=f"{FORMAT_WARNING}: {reason}"
+        )
+
+    # The number of the word before each space, to find the same place in the answer.
+    breaks: dict[int, tuple[int, int]] = {}
+    word = 0
+    for start, end in (gap for _start, _end, gaps in blocks for gap in gaps):
+        while word + 1 < len(old) and old[word + 1].start < end:
+            word += 1
+        left, right = partner.get(word), partner.get(word + 1)
+        if left is None or right != left + 1 or old[word].end > start:
+            continue
+        if _BLANK_LINE_RE.search(answer, new[left].end, new[right].start):
+            breaks[word] = (start, end)
+    hunks = [_break_hunk(original, start, end) for start, end in breaks.values()]
+    return ProofreadPlan(original=original, model_output=answer, hunks=_numbered(hunks))
+
+
+def _break_hunk(text: str, start: int, end: int) -> Hunk:
+    before, after = _context_snippet(text, start, end)
+    return Hunk(
+        id=0,
+        orig_start=start,
+        orig_end=end,
+        orig_text=text[start:end],
+        new_text="\n\n",
+        kind="format",
+        enabled=True,
+        reason="paragraph-break",
+        context_before=before,
+        context_after=after,
+    )
+
+
+def _numbered(hunks: list[Hunk]) -> list[Hunk]:
+    hunks.sort(key=lambda h: (h.orig_start, h.orig_end))
+    for number, h in enumerate(hunks):
+        h.id = number
+    return hunks
+
+
+def merge_format_plan(plan: ProofreadPlan, breaks: ProofreadPlan) -> ProofreadPlan:
+    """Add paragraph breaks to a plan. `breaks` was made for what `plan` results in now.
+
+    All hunks refer to the original text of `plan` and none overlap, so each can be switched
+    on and off without the others. A break inside of another change is left out.
+    """
+    if breaks.original != plan.apply():
+        raise ValueError("the paragraph breaks belong to another text")
+    # (start in the result, start and end in the original, change) of everything the result consists of
+    pieces: list[tuple[int, int, int, Hunk | None]] = []
+    cursor = length = 0
+    for h in sorted((h for h in plan.hunks if h.enabled), key=lambda h: (h.orig_start, h.orig_end, h.id)):
+        if h.orig_start < cursor:  # as in apply_hunks()
+            continue
+        pieces.append((length, cursor, h.orig_start, None))
+        length += h.orig_start - cursor
+        pieces.append((length, h.orig_start, h.orig_end, h))
+        length += len(h.new_text)
+        cursor = h.orig_end
+    pieces.append((length, cursor, len(plan.original), None))
+
+    hunks = list(plan.hunks)
+    for b in breaks.hunks:
+        for start, orig_start, orig_end, h in pieces:
+            offset = b.orig_start - start
+            size = orig_end - orig_start if h is None else len(h.new_text)
+            if offset < 0 or offset + len(b.orig_text) > size:
+                continue
+            if h is None:
+                orig_start += offset
+                orig_end = orig_start + len(b.orig_text)
+            elif h.new_text != b.orig_text:
+                break  # a part of a longer change
+            touched = [o for o in hunks if _overlaps(o, orig_start, orig_end)]
+            # A change to the same space is replaced: a blank line says it all.
+            if all(not (o.orig_text + o.new_text).strip() and o.kind != "format" for o in touched) and all(
+                orig_start <= o.orig_start and o.orig_end <= orig_end for o in touched
+            ):
+                hunks = [o for o in hunks if o not in touched]
+                hunks.append(_break_hunk(plan.original, orig_start, orig_end))
+            break
+
+    warnings = [line for line in plan.warning.splitlines() if not line.startswith(FORMAT_WARNING)]
+    return ProofreadPlan(
+        original=plan.original,
+        model_output=plan.model_output,
+        hunks=_numbered(hunks),
+        suspicious=plan.suspicious,
+        warning="\n".join([*warnings, *breaks.warning.splitlines()]),
+    )
+
+
+def _overlaps(h: Hunk, start: int, end: int) -> bool:
+    if h.orig_start == h.orig_end or start == end:
+        # Text that is added at the edge of the space is fine, except another space.
+        inside = start < h.orig_start < end or h.orig_start < start < h.orig_end
+        return inside or (start <= h.orig_start and h.orig_end <= end and not h.new_text.strip())
+    return h.orig_start < end and start < h.orig_end

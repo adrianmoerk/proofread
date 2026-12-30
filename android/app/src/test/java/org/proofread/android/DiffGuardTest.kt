@@ -212,6 +212,91 @@ class DiffGuardTest {
     }
 
     @Test
+    fun aListTurnedIntoProseStaysAList() {
+        val list = "- point 1\n- point 2"
+        assertResult(list, "Point 1, point 2.", "- Point 1\n- point 2.")
+        assertResult(list, "- Point 1, - Point 2", "- Point 1\n- Point 2")
+        assertResult("- point 1.\n- point 2", "- Point 1, - Point 2", "- Point 1.\n- Point 2")
+        assertResult(list, "Point 1\nPoint 2", "- Point 1\n- Point 2")
+        assertResult(list, "1. Point 1\n2. Point 2", "- Point 1\n- Point 2")
+        assertResult(
+            "hallo anna\n- milch\n- brot\ndanke",
+            "Hallo Anna,\n\n* Milch\n* Brot\n\nDanke",
+            "Hallo Anna\n- Milch\n- Brot\nDanke",
+        )
+        assertFalse(
+            buildPlan("- rote milch\n- altes brot\n- neues bier", "rote milch\naltes brot\nneues bier").suspicious,
+        )
+    }
+
+    @Test
+    fun listMarkersAndIndentationAreHeld() {
+        for ((orig, model) in listOf(
+            "- eins\n- zwei" to "– eins\n— zwei",
+            "– eins" to "eins",
+            "* eins" to "- eins",
+            "• eins" to "eins",
+            "- eins" to "-  eins",
+            "- eins" to "- - eins",
+            "> - eins" to "> eins",
+            "1. eins\n2. zwei" to "1) eins\n2) zwei",
+            "1. eins" to "1 eins",
+            "1.) eins" to "1. eins",
+            "(1) eins" to "1) eins",
+            "1.2. eins" to "1.2 eins",
+            "a) eins" to "A) eins",
+            "a) eins" to "a. eins",
+            "ii) eins" to "ii. eins",
+            "- [ ] eins" to "- [] eins",
+            "- [ ] eins" to "- eins",
+            "- [x] eins" to "- [X] eins",
+            "- eins\n  - zwei" to "- eins\n- zwei",
+            "- eins\n- zwei" to "- eins\n  - zwei",
+            "eins\n    zwei" to "eins\nzwei",
+            "eins\n\tzwei" to "eins\n    zwei",
+            "so:\neins\nzwei" to "so:\n- eins\n- zwei",
+            "so:\neins\nzwei" to "so:\n• eins\n• zwei",
+            "so:\n1 eins\n2 zwei" to "so:\n1. eins\n2. zwei",
+            "so:\neins\nzwei" to "so:\n  eins\n  zwei",
+        )) assertHeld(orig, model)
+        assertFalse(buildPlan("so\nfoo", "so\n- völlig").apply().startsWith("so\n-"))
+    }
+
+    @Test
+    fun theTextOfAListItemIsStillCorrected() {
+        for ((orig, model) in listOf(
+            "- das haus" to "- Das Haus",
+            "- https://example.org/a laeuft nich" to "- https://example.org/a läuft nicht.",
+            "- hallo  welt" to "- hallo welt",
+            "- eins\n- zwei" to "- eins,\n- zwei.",
+            "- hallo" to "- \"hallo\"",
+            "- das ist gut , oder" to "- Das ist gut, oder?",
+            "  - das laeuft garnicht\n    - udn das" to "  - Das läuft gar nicht.\n    - Und das.",
+            "1. das haus\n2. die tuer" to "1. Das Haus\n2. Die Tür",
+            "a) das haus" to "a) Das Haus",
+            "- [ ] das haus" to "- [ ] Das Haus",
+            "- eins \n- zwei" to "- eins\n- zwei",
+        )) assertApplied(orig, model)
+    }
+
+    @Test
+    fun proseIsNoList() {
+        for ((orig, model) in listOf(
+            "hallo  welt" to "hallo welt",
+            "z.b. morgen" to "z. B. morgen",
+            "z. b. morgen" to "z. B. morgen",
+            "Dr Mueller kommt" to "Dr. Müller kommt",
+            "gut\nDr. mueller kommt" to "Gut.\nDr. Müller kommt.",
+            "es waren\n5" to "Es waren\n5.",
+            "das ist gut - oder" to "Das ist gut – oder?",
+            "hallo welt" to "(hallo) „welt“",
+            "hallo anna\nich komme" to "Hallo Anna,\nich komme.",
+        )) assertApplied(orig, model)
+        assertHeld("-5 Grad", "5 Grad", "protected")
+        assertResult("das war gut\nbis dann", "Das war gut. Bis dann.", "Das war gut.\nBis dann.")
+    }
+
+    @Test
     fun wordsAreJoinedSplitAndHyphenated() {
         assertApplied("die daten bank verbindung laeuft", "Die Datenbankverbindung läuft.", "compound-join")
         assertApplied("der mail server laeuft auf dem fest netz", "Der mail-server läuft auf dem Festnetz.")

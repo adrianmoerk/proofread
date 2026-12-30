@@ -7,6 +7,10 @@
   field,
   # Corrects the selection at once, and only opens the popup if there is something to decide
   quick ? "Super+Alt+P",
+  # Splits the selection into paragraphs, such as "Super+Ctrl+P"
+  format ? null,
+  # Corrects the selection and splits it, such as "Super+Ctrl+Shift+P"
+  both ? null,
   # How long the keys may still be held down before text is copied
   settleMs,
 }: let
@@ -57,6 +61,16 @@
       keys = quick;
       mode = "quick";
       title = "Schreibprüfung: markierten Text sofort korrigieren";
+    }
+    ++ lib.optional (format != null) {
+      keys = format;
+      mode = "format";
+      title = "Schreibprüfung: markierten Text in Absätze gliedern";
+    }
+    ++ lib.optional (both != null) {
+      keys = both;
+      mode = "both";
+      title = "Schreibprüfung: markierten Text korrigieren und gliedern";
     };
   arguments = bind: ["--mode" bind.mode "--settle-ms" (toString settleMs)];
   command = bind: lib.concatStringsSep " " ([program] ++ arguments bind);

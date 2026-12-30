@@ -174,6 +174,19 @@ private val TOKEN_RE = Regex(
 )
 private val CLUSTER_RE = Regex("""[\s\S][$MARKS]*""")
 private val LINE_BREAK_RE = Regex("""\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]""")
+
+// What makes a line part of a list: the indentation, quote marks and bullets, a number or letter
+// ("1.", "1.2.", "1.)", "(a)", "ii)"), and a checkbox. "z. B." and "3.5" are no markers.
+private val LINE_START_RE = Regex(
+    """^[$INLINE_SPACE_CLASS\r]*(?=[^$SPACE_CLASS])""" +
+        """((?:[>*+•‣◦▪▫●○■□·–—\-][$INLINE_SPACE_CLASS\r]*)*""" +
+        """(?:(?:\p{Nd}{1,3}(?:\.\p{Nd}{1,3})*\.\)?|\(?(?:\p{Nd}{1,3}|[ivxIVX]{1,5}|[A-Za-z])\))""" +
+        """[$INLINE_SPACE_CLASS\r]+)?""" +
+        """(?:\[[ xX]\][$INLINE_SPACE_CLASS\r]*)?)""",
+)
+
+// Longer than any indentation and marker.
+private const val LINE_START_REACH = 200
 private val SENTENCE_BREAK_RE = Regex("""[\n\r\u2028\u2029]|[.!?…](?=[$SPACE_CLASS])""")
 private val NEGATED_VERB_RE = Regex("""n?['’]t$EDGE""")
 
@@ -385,6 +398,17 @@ private fun wordsOf(text: String): List<String> =
 private fun isLineChange(origText: String, newText: String): Boolean =
     LINE_BREAK_RE.findAll(origText).count() != LINE_BREAK_RE.findAll(newText).count()
 
+/** Indentation and list marker of every line. A line of spaces has none. */
+private fun lineStarts(text: String): List<String> =
+    text.split("\n").map { LINE_START_RE.find(it)?.value.orEmpty() }
+
+/** Whether an edit adds, removes or changes a list marker or the indentation. */
+private fun changesLineStart(origText: String, newText: String, start: Int, end: Int, context: String): Boolean {
+    val before = context.substring(maxOf(0, start - LINE_START_REACH), start).substringAfterLast('\n')
+    val after = context.substring(end, minOf(context.length, end + LINE_START_REACH)).substringBefore('\n')
+    return lineStarts(before + origText + after) != lineStarts(before + newText + after)
+}
+
 private fun countNegations(text: String): Int =
     wordsOf(text).map(::foldGerman).count { it in NEGATIONS || it.startsWith("kein") } +
         NEGATED_VERB_RE.findAll(text.casefold()).count()
@@ -481,14 +505,20 @@ private fun classifyEdit(
     if (protectedSpans.any { touchesProtected(start, end, origText, newText, it, endsSentence) }) {
         return Verdict(HunkKind.REWRITE, false, "protected")
     }
+    val isPunct = isPurePunctOrSpace(origText) && isPurePunctOrSpace(newText)
+    val isLineChange = isLineChange(origText, newText)
+    if (isPunct && !isLineChange && changesNumber(origText, newText, start, end, context)) {
+        return Verdict(HunkKind.REWRITE, false, "contains-digits")
+    }
+    // Lists stay as they are: no "- " -> "– ", "1." -> "1)" or other indentation.
+    if (!isLineChange && changesLineStart(origText, newText, start, end, context)) {
+        return Verdict(HunkKind.REWRITE, false, "newline-change")
+    }
     if (isCaseOnly(origText, newText)) return Verdict(HunkKind.CASE, true, "capitalization")
 
-    if (isPurePunctOrSpace(origText) && isPurePunctOrSpace(newText)) {
+    if (isPunct) {
         // Never delete line breaks, or add or remove blank lines, without asking.
-        if (isLineChange(origText, newText)) return Verdict(HunkKind.REWRITE, false, "newline-change")
-        if (changesNumber(origText, newText, start, end, context)) {
-            return Verdict(HunkKind.REWRITE, false, "contains-digits")
-        }
+        if (isLineChange) return Verdict(HunkKind.REWRITE, false, "newline-change")
         if (origText.any { it in PUNCT_CHARS } || newText.any { it in PUNCT_CHARS }) {
             return Verdict(HunkKind.PUNCTUATION, true, "punctuation")
         }
@@ -914,6 +944,23 @@ private fun groupMovedWords(original: String, hunks: MutableList<Hunk>) {
     }
 }
 
+/** Switch off the comma of "- a, - b" if the line break it replaces stays. */
+private fun holdMergedItems(original: String, hunks: MutableList<Hunk>) {
+    for (index in 0 until hunks.size - 1) {
+        val h = hunks[index]
+        val following = hunks[index + 1]
+        if (h.enabled && h.kind == HunkKind.PUNCTUATION && h.origEnd == following.origStart &&
+            following.reason == "newline-change" &&
+            following.origText.count { it == '\n' } > following.newText.count { it == '\n' }
+        ) {
+            val nextLine = original.substring(original.indexOf('\n', following.origStart) + 1).substringBefore('\n')
+            if (!LINE_START_RE.find(nextLine)?.groupValues?.get(1).isNullOrEmpty()) {
+                hunks[index] = h.copy(kind = HunkKind.REWRITE, enabled = false, reason = "newline-change")
+            }
+        }
+    }
+}
+
 /**
  * Diff the model's answer against the original and classify every hunk.
  *
@@ -951,6 +998,7 @@ fun buildPlan(original: String, rawModelOutput: String, isKnown: (String) -> Boo
         )
     }
     groupMovedWords(text, hunks)
+    holdMergedItems(text, hunks)
 
     var warning = ""
     val length = text.pyStrip().length
@@ -961,8 +1009,9 @@ fun buildPlan(original: String, rawModelOutput: String, isKnown: (String) -> Boo
             "alle Änderungen standardmäßig deaktiviert."
         hunks = hunks.mapTo(mutableListOf()) { it.copy(enabled = false) }
     } else if (wordCount >= 5) {
+        // A changed list marker rewords nothing.
         val rewritten = hunks.filter { it.kind == HunkKind.REWRITE && it.reason != "protected" }
-            .sumOf { maxOf(1, wordsOf(it.origText).size) }
+            .sumOf { maxOf(if (it.reason == "newline-change") 0 else 1, wordsOf(it.origText).size) }
         if (rewritten.toDouble() / wordCount > 0.45) {
             warning = "Modell hat große Teile umformuliert — Umformulierungen bleiben blockiert."
         }

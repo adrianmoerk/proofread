@@ -18,6 +18,8 @@ _DE = {
     "app.title": "Schreibprüfung",
     "clean.title": "Alles korrekt",
     "clean.body": "Es gibt nichts zu ändern.",
+    "clean.format.title": "Keine neuen Absätze",
+    "clean.format.body": "Der Text ist kurz oder schon gut gegliedert. Rechtschreibung wurde nicht geprüft.",
     "loading.starting": "Das Sprachmodell startet …",
     "loading.checking": "Dein Text wird geprüft …",
     "loading.queued": "Wird übernommen…",
@@ -27,6 +29,7 @@ _DE = {
     "button.close": "Schließen",
     "button.retry": "Noch einmal",
     "button.undo": "Rückgängig",
+    "button.format.tooltip": "Den Text in Absätze gliedern. Die Wörter bleiben, wie sie sind.",
     "button.safe": "Alle sicheren",
     "button.safe.tooltip": "Alle unbedenklichen Änderungen einschalten",
     "button.rewrites.tooltip": (
@@ -43,6 +46,7 @@ _DE = {
     "preset.de-en.tooltip": "Als Deutsch mit englischen Fachwörtern prüfen",
     "preset.de.tooltip": "Als Deutsch prüfen",
     "preset.en.tooltip": "Als Englisch prüfen",
+    "endpoint.tooltip": "Mit einem anderen Sprachmodell prüfen",
     # shortcuts
     "key.space": "Leertaste",
     "hint.select": "wählen",
@@ -51,6 +55,7 @@ _DE = {
     "hint.edit": "bearbeiten",
     "hint.ignore": "Wort ignorieren",
     "hint.rerun": "neu prüfen",
+    "hint.format": "Absätze",
     # review
     "review.changes": "Änderungen",
     "review.no_changes": "Keine Änderungen",
@@ -104,6 +109,8 @@ _DE = {
     "reason.apostrophe.text": "Apostroph eingesetzt.",
     "reason.newline-change.label": "Zeilenumbruch",
     "reason.newline-change.text": "Ändert die Zeilenaufteilung und ist deshalb zunächst aus.",
+    "reason.paragraph-break.label": "Absatz",
+    "reason.paragraph-break.text": "Beginnt hier einen neuen Absatz. Die Wörter bleiben, wie sie sind.",
     "reason.protected.label": "Geschützt",
     "reason.protected.text": "Steht in einer URL, einem Pfad oder Code und ist deshalb zunächst aus.",
     "reason.contains-digits.label": "Zahl geändert",
@@ -167,6 +174,8 @@ _EN = {
     "app.title": "Proofreading",
     "clean.title": "All correct",
     "clean.body": "There is nothing to change.",
+    "clean.format.title": "No new paragraphs",
+    "clean.format.body": "The text is short or already well structured. Spelling was not checked.",
     "loading.starting": "The language model is starting …",
     "loading.checking": "Checking your text …",
     "loading.queued": "Will apply…",
@@ -176,6 +185,7 @@ _EN = {
     "button.close": "Close",
     "button.retry": "Try again",
     "button.undo": "Undo",
+    "button.format.tooltip": "Split the text into paragraphs. The words stay as they are.",
     "button.safe": "All safe ones",
     "button.safe.tooltip": "Turn on all changes that are safe",
     "button.rewrites.tooltip": (
@@ -192,6 +202,7 @@ _EN = {
     "preset.de-en.tooltip": "Check as German with English technical terms",
     "preset.de.tooltip": "Check as German",
     "preset.en.tooltip": "Check as English",
+    "endpoint.tooltip": "Check with another language model",
     # shortcuts
     "key.space": "Space",
     "hint.select": "select",
@@ -200,6 +211,7 @@ _EN = {
     "hint.edit": "edit",
     "hint.ignore": "ignore word",
     "hint.rerun": "check again",
+    "hint.format": "paragraphs",
     # review
     "review.changes": "Changes",
     "review.no_changes": "No changes",
@@ -253,6 +265,8 @@ _EN = {
     "reason.apostrophe.text": "Added an apostrophe.",
     "reason.newline-change.label": "Line break",
     "reason.newline-change.text": "Changes the line layout, so it starts switched off.",
+    "reason.paragraph-break.label": "Paragraph",
+    "reason.paragraph-break.text": "Starts a new paragraph here. The words stay as they are.",
     "reason.protected.label": "Protected",
     "reason.protected.text": "Is part of a URL, path or code, so it starts switched off.",
     "reason.contains-digits.label": "Number changed",

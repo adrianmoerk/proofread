@@ -1,4 +1,4 @@
-"""proofread setup and proofread setup-keybinds."""
+"""proofread setup, setup-models and setup-keybinds."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from . import keybinds
+from . import keybinds, setup_models
 from .client import check_endpoint_health
 from .config import (
     DEFAULT_ENDPOINT,
@@ -271,7 +271,8 @@ def run_setup(args: argparse.Namespace) -> int:
         target = args.desktop if args.desktop not in (None, "auto") else keybinds.find_target(os.environ)
         print(
             "\nTastenkürzel: Super+P für markierten Text, Super+Shift+P für das ganze Eingabefeld,\n"
-            "Super+Alt+P korrigiert markierten Text sofort\n"
+            "Super+Alt+P korrigiert markierten Text sofort, Super+Ctrl+P gliedert ihn in Absätze,\n"
+            "Super+Ctrl+Shift+P macht beides\n"
         )
         if args.apply or (target != "kde" and dialog.confirm("Jetzt einrichten?")):
             keybinds.apply(target, dialog.confirm)
@@ -285,7 +286,7 @@ def run_setup(args: argparse.Namespace) -> int:
         ok, detail = check_endpoint_health(server)
         print(f"Server {server.base_url}: {'läuft' if ok else 'antwortet nicht richtig'} ({detail})")
         if server.base_url == OLLAMA_URL and (not ok or detail != "ok"):
-            print(f"Modell laden: ollama pull {server.model}")
+            print(f"Modell laden: ollama pull {server.model} (oder geführt: proofread setup-models)")
     print('\nAusprobieren: proofread "das ist ein tset"')
     return 0 if written else 1
 
@@ -309,6 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Server, Sprache und Tastenkürzel einrichten",
         description="Fragt nach Server und Sprache, schreibt config.json, prüft die nötigen Programme und zeigt "
         "die Tastenkürzel. Ohne Terminal gelten die Vorgaben.",
+        epilog="Noch kein Modell? „proofread setup-models“ lädt eines für Ollama oder llama-server.",
     )
     s.add_argument("--endpoint", metavar="ZIEL", help="local, ollama, keep oder eine Adresse mit /v1")
     s.add_argument("--model", help="Name des Modells auf dem Server")
@@ -322,10 +324,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="nichts fragen; erlaubt auch Änderungen an der Desktop-Konfiguration")
     s.set_defaults(run=run_setup)
 
+    m = commands.add_parser(
+        "setup-models",
+        help="ein lokales Modell laden, mit Ollama oder als GGUF",
+        description="Sets up a local model with Ollama or llama-server and puts it into config.json. "
+        "Asks before it installs, downloads or writes anything.",
+    )
+    setup_models.add_arguments(m)
+    m.set_defaults(run=setup_models.run_args)
+
     k = commands.add_parser(
         "setup-keybinds",
         help="nur die Tastenkürzel",
-        description="Zeigt, wie Super+P, Super+Shift+P und Super+Alt+P auf diesem Desktop belegt werden. --apply trägt sie ein: "
+        description=f"Zeigt, wie {keybinds.KEYS} auf diesem Desktop belegt werden. --apply trägt sie ein: "
         "in eine eigene Datei, und erst nach Rückfrage als Zeile in die Konfiguration des Desktops.",
     )
     k.add_argument("--desktop", choices=("auto", *keybinds.TARGETS), default="auto")

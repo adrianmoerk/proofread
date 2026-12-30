@@ -92,8 +92,8 @@ class StubServer:
         if self.error_in_stream:
             self._event(handler, self.error)
             return
-        for word in self.answer.split(" "):
-            piece = word if word == self.answer.split(" ")[0] else f" {word}"
+        for i, word in enumerate(self.answer.split(" ")):
+            piece = f" {word}" if i else word
             self._event(handler, {"model": "gemma-4-e2b", "choices": [{"delta": {"content": piece}}]})
         if self.finish_reason is None:
             return  # the connection drops in the middle of the answer

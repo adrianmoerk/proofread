@@ -11,11 +11,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .i18n import UI_LANGUAGES
-from .prompts import CUSTOM, DEFAULT_PRESET, PRESETS
+from .prompts import AUTO, CUSTOM, DEFAULT_PRESET, PRESETS, detect_language
 
 DESKTOPS = ("auto", "niri", "hyprland", "sway", "kde", "gnome", "x11")
 PASTE_MODES = ("auto", "type", "clipboard-safe")
-PROMPT_PRESETS = (*PRESETS, CUSTOM)
+PROMPT_PRESETS = (*PRESETS, CUSTOM, AUTO)
 
 
 class ConfigError(ValueError):
@@ -92,12 +92,23 @@ class ProofreadConfig:
     paste_delay_ms: int = 120
     clipboard_restore_delay_ms: int = 250
     prompt_preset: str = DEFAULT_PRESET
-    system_prompt: str = PRESETS[DEFAULT_PRESET]  # the resolved text, whatever the preset
+    # The resolved text, whatever the preset. With "auto" only a fallback, see for_text().
+    system_prompt: str = PRESETS[DEFAULT_PRESET]
     desktop: str = "auto"
     paste_mode: str = "auto"
     ui_language: str = "auto"  # of the popup; "auto" follows the locale
     blocked_apps: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+
+    def with_preset(self, preset: str) -> ProofreadConfig:
+        """The same settings with another preset. The one in use keeps its own instruction."""
+        if preset == self.prompt_preset:
+            return self
+        return replace(self, prompt_preset=preset, system_prompt=PRESETS.get(preset, PRESETS[DEFAULT_PRESET]))
+
+    def for_text(self, text: str) -> ProofreadConfig:
+        """With "auto", the preset for the language of this text."""
+        return self.with_preset(detect_language(text)) if self.prompt_preset == AUTO else self
 
 
 # Where the NixOS module of proofread-llm listens and what it writes.
@@ -171,7 +182,7 @@ def _resolve_prompt(data: dict[str, Any]) -> tuple[str, str, tuple[str, ...]]:
     if preset != CUSTOM:
         unused = " und ".join(key for key in ("system_prompt", "system_prompt_file") if data.get(key))
         warning = f"{unused} bleibt ungenutzt, solange prompt_preset „{preset}“ ist und nicht „custom“."
-        return preset, PRESETS[preset], ((warning,) if unused else ())
+        return preset, PRESETS.get(preset, PRESETS[DEFAULT_PRESET]), ((warning,) if unused else ())
     if not text and path:
         try:
             text = Path(path).expanduser().read_text(encoding="utf-8").strip()

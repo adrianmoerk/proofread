@@ -5,7 +5,8 @@ or a server elsewhere, their requirements count instead, and `proofread` itself 
 to nothing.
 
 **Sizes on this page are exact or calculated. Speeds are estimates: they were worked out
-from the size of the model and have not been measured.** Run
+from the size of the model and have not been measured, except those for
+[Gemma 4 E4B](#gemma-4-e4b).** Run
 [`proofread --bench`](#measure-it-yourself) to see what your computer does.
 
 ## Short version
@@ -86,6 +87,24 @@ be shorter, because the server guesses ahead from your text (speculative decodin
 
 The first correction after a start isn't slower: the server reads its fixed instruction as
 soon as it is up. The popup opens right away in any case and shows the progress.
+
+## Gemma 4 E4B
+
+On NixOS, `services.proofread-llm.model = "e4b"` runs the larger Gemma 4 E4B, see
+[nixos.md](nixos.md#gemma-4-e4b-on-an-nvidia-card). Measured on one PC with an RTX 2080 Ti
+(11 GB) and an NVMe SSD, with `backend = "cuda"` and the default settings:
+
+| | E2B | E4B |
+| --- | --- | --- |
+| Download | 2.62 GB | 4.22 GB |
+| Graphics memory | 3.2 GB | 5.5 GB |
+| Start, file not in RAM yet | 2.2 s | 3.2 s |
+| Start, file still in RAM | 1.2 s | 1.6 s |
+| Tokens per second | about 185 | about 117 |
+| A sentence of 28 words | 0.2 s | 0.3 s |
+
+So take a card with 8 GB for E4B. With 6 GB it gets tight next to a desktop; `parallel = 1`
+saves about 0.7 GB (calculated). From a slower disk, the first start takes longer.
 
 ## Measure it yourself
 

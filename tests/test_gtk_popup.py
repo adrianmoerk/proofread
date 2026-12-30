@@ -19,7 +19,7 @@ from proofread.dictionary import default_dictionary_path
 from proofread.diff_guard import build_plan
 from proofread.popup import APP_ID, preset_loaders
 from proofread.prompts import PRESETS
-from proofread.review import Checked, LoadTask, check_loader
+from proofread.review import Checked, LoadTask, add_format_loader, check_loader, format_loader
 from tests.stub_server import StubServer
 
 try:
@@ -480,6 +480,85 @@ class GtkPopupTests(unittest.TestCase):
         self.press(popup, "3")
         self.assertEqual((popup.view, popup._preset_buttons), ("review", {}))
 
+    def two_servers(self, **options: object) -> tuple[StubServer, popup_gtk.ProofreadPopup]:
+        """The first one is self.stub. The other one has a larger model."""
+        other = StubServer(GUARDED)
+        self.addCleanup(other.close)
+        large = replace(other.endpoint(), name="gross", model="gemma-4-e4b")
+        config = replace(self.stub.config(**options), endpoints=[self.stub.endpoint(), large])
+        self.enterContext(mock.patch("proofread.client.check_endpoint_health", return_value=(True, "ok")))
+        popup = popup_gtk.ProofreadPopup(
+            self.app, TEXT, check_loader(TEXT, config), LoadTask(check_loader(TEXT, config)).start(),
+            make_loader=preset_loaders(TEXT, config), current_preset=config.prompt_preset,
+        )  # fmt: skip
+        popup.window.present()
+        self.addCleanup(popup.window.destroy)
+        self.spin(lambda: popup.view == "review")
+        return other, popup
+
+    def test_a_single_server_has_no_menu(self) -> None:
+        popup = self.reviewed()
+        self.assertIsNone(popup._endpoint_menu)
+        self.press(popup, "m")
+        self.assertEqual(popup.view, "review")
+
+    def test_another_model_checks_again(self) -> None:
+        other, popup = self.two_servers()
+        self.assertEqual((len(self.stub.requests), len(other.requests)), (1, 0))
+        popup._endpoint_menu.set_selected(1)  # what a click in the list does
+        self.assertEqual((popup.view, popup.endpoint), ("loading", 1))
+        self.spin(lambda: popup.view == "review")
+        self.assertEqual((len(self.stub.requests), len(other.requests)), (1, 1))
+        # The language and "r" keep the model, and the model keeps the language.
+        self.press(popup, "3")
+        self.spin(lambda: popup.view == "review")
+        self.press(popup, "r")
+        self.spin(lambda: popup.view == "review")
+        self.assertEqual((len(self.stub.requests), len(other.requests)), (1, 3))
+        popup.switch_endpoint(0)
+        self.spin(lambda: popup.view == "review")
+        self.assertEqual(popup._endpoint_menu.get_selected(), 0)
+        self.assertEqual(len(self.stub.requests), 2)
+        self.assertEqual(self.stub.requests[1]["messages"][0]["content"], PRESETS["en"])
+
+    def test_a_chosen_model_never_falls_back(self) -> None:
+        other, popup = self.two_servers()
+        other.status = 500
+        popup.switch_endpoint(1)
+        self.spin(lambda: popup.view == "error")
+        self.assertEqual(len(self.stub.requests), 1)
+        popup.switch_endpoint(0)
+        self.spin(lambda: popup.view == "review")
+
+    def test_the_menu_shows_who_answered(self) -> None:
+        other = StubServer(GUARDED)
+        self.addCleanup(other.close)
+        self.stub.status = 500
+        second = replace(other.endpoint(), name="zweiter")
+        config = replace(self.stub.config(), endpoints=[self.stub.endpoint(), second])
+        with mock.patch("proofread.client.check_endpoint_health", return_value=(True, "ok")):
+            popup = popup_gtk.ProofreadPopup(
+                self.app, TEXT, check_loader(TEXT, config), LoadTask(check_loader(TEXT, config)).start(),
+                make_loader=preset_loaders(TEXT, config), current_preset="de-en",
+            )  # fmt: skip
+            self.addCleanup(popup.window.destroy)
+            self.spin(lambda: popup.view == "review")
+        self.assertEqual((popup._endpoint_menu.get_selected(), popup.endpoint), (1, 1))
+        self.assertEqual((popup.view, len(other.requests)), ("review", 1))  # not taken for a choice
+
+    def test_keys_belong_to_the_open_menu(self) -> None:
+        _other, popup = self.two_servers()
+        self.press(popup, "m")
+        self.assertTrue(popup._endpoint_menu_open())
+        self.spin(lambda: time.monotonic() >= popup._accept_from)
+        for name in ("Down", "Escape", "Return"):
+            self.assertFalse(popup.handle_key(getattr(Gdk, f"KEY_{name}")))
+        self.assertFalse(popup._closed)
+
+    def test_auto_presses_the_button_of_the_language(self) -> None:
+        popup = self.open("this is teh text", make_loader=preset_loaders("this is teh text", self.stub.config()), current_preset="auto")
+        self.assertEqual([name for name, button in popup._preset_buttons.items() if button.get_active()], ["en"])
+
     def test_the_style_is_added_once(self) -> None:
         self.open()
         with mock.patch.object(popup_gtk.Gtk.StyleContext, "add_provider_for_display") as add:
@@ -557,7 +636,10 @@ class GtkPopupTests(unittest.TestCase):
     def check_size(self) -> None:
         words = " ".join(f"fehlr{i}" for i in range(40))
         plan = build_plan(words, words.replace("fehlr", "Fehler"))
-        popup = self.reviewed(copies=True, notice=_copy_notice(Window(), "Automatisch ersetzen geht hier nicht: " + "x " * 50))
+        servers = [replace(self.stub.endpoint(), name=f"server{i}", model="m" * 40) for i in range(2)]
+        loaders = preset_loaders(TEXT, replace(self.stub.config(), endpoints=servers))
+        notice = _copy_notice(Window(), "Automatisch ersetzen geht hier nicht: " + "x " * 50)
+        popup = self.reviewed(copies=True, notice=notice, make_loader=loaders)
         popup.show_checked(Checked(plan, "Gemma 4 E2B · 12,3 s · CPU statt GPU"))
         for show in (lambda: None, popup.edit, popup.ignore_word, lambda: popup.show_error(ValueError("x" * 40 + " " + "lang " * 60))):
             show()
@@ -565,6 +647,61 @@ class GtkPopupTests(unittest.TestCase):
             height = popup.window.measure(Gtk.Orientation.VERTICAL, 780).minimum
             self.assertLessEqual(width, 780)
             self.assertLessEqual(height, 540)
+
+    LONG = (
+        "ich habe das neue Release gestern getestet und es läuft gut. Nur der Export macht noch Probleme. "
+        "Wegen Freitag wollte ich noch fragen, wer zum Essen mitkommt. Ich würde dann einen Tisch reservieren."
+    )
+
+    def test_format_adds_paragraphs_to_the_changes(self) -> None:
+        config = self.stub.config()
+        self.stub.answer = self.LONG.replace("ich", "Ich", 1)
+        popup = self.open(self.LONG, add_format=lambda checked: add_format_loader(checked, config))
+        self.assertFalse(popup._format_button.get_visible())  # not while loading
+        self.spin(lambda: popup.view == "review")
+        self.assertTrue(popup._format_button.get_visible())
+        self.press(popup, "space")  # switched off by the user, and stays that way
+        self.stub.answer = self.LONG.replace("Probleme. ", "Probleme.\n\n")
+        self.press(popup, "f")
+        self.assertEqual(popup.view, "loading")
+        self.spin(lambda: popup.view == "review")
+        self.assertEqual([h.enabled for h in popup.state.hunks], [False, True])
+        self.assertEqual(popup._row_words[1][1].get_text(), "Probleme. ↵↵ Wegen")
+        self.accept(popup)
+        self.assertEqual(popup.result, self.LONG.replace("Probleme. ", "Probleme.\n\n"))
+
+    def test_format_works_when_the_spelling_is_right(self) -> None:
+        config = self.stub.config()
+        self.stub.answer = self.LONG
+        popup = self.open(self.LONG, add_format=lambda checked: add_format_loader(checked, config))
+        self.spin(lambda: popup.view == "clean")
+        self.stub.answer = self.LONG.replace("Probleme. ", "Probleme.\n\n")
+        popup._format_button.emit("clicked")
+        self.spin(lambda: popup.view == "review")
+        self.assertEqual(len(popup.state.hunks), 1)
+
+    def test_the_button_fits_into_the_window(self) -> None:
+        for language in i18n.LANGUAGES:
+            i18n.set_language(language)
+            self.addCleanup(i18n.set_language, "de")
+            servers = [replace(self.stub.endpoint(), name=f"server{i}", model="m" * 40) for i in range(2)]
+            loaders = preset_loaders(self.LONG, replace(self.stub.config(), endpoints=servers))
+            popup = self.open(self.LONG, copies=True, make_loader=loaders, add_format=lambda _checked: None)
+            popup.show_checked(Checked(build_plan(self.LONG, self.LONG.replace("ich", "Ich", 1)), "Gemma 4 E2B · 1,2 s"))
+            self.assertLessEqual(popup.window.measure(Gtk.Orientation.HORIZONTAL, -1).minimum, 780)
+
+    def test_short_texts_have_no_format_button(self) -> None:
+        popup = self.reviewed(add_format=lambda checked: add_format_loader(checked, self.stub.config()))
+        self.assertFalse(popup._format_button.get_visible())
+        self.press(popup, "f")
+        self.assertEqual(popup.view, "review")
+
+    def test_without_a_check_the_popup_doesnt_say_that_all_is_correct(self) -> None:
+        popup = self.reviewed()
+        popup.show_checked(format_loader("Kurz.", self.stub.config())(None, None))
+        self.assertEqual((popup.view, popup._clean_title.get_text()), ("clean", "Keine neuen Absätze"))
+        popup.show_checked(Checked(build_plan("Gut.", "Gut."), ""))
+        self.assertEqual(popup._clean_title.get_text(), "Alles korrekt")
 
 
 if __name__ == "__main__":

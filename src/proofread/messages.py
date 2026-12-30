@@ -13,7 +13,7 @@ from .i18n import language, t
 _REASONS = frozenset({
     "capitalization", "punctuation", "whitespace", "umlaut/eszett", "transposition", "compound-join",
     "word-split", "doubled-word", "hyphenation", "apostrophe", "newline-change", "protected",
-    "contains-digits", "negation", "real-word-swap", "moved-word", "inflection",
+    "contains-digits", "negation", "real-word-swap", "moved-word", "inflection", "paragraph-break",
 })  # fmt: skip
 _KINDS = {
     "case": "reason.capitalization",
@@ -21,6 +21,7 @@ _KINDS = {
     "typo": "kind.typo",
     "grammar": "kind.grammar",
     "rewrite": "kind.rewrite",
+    "format": "reason.paragraph-break",
 }
 
 
@@ -49,6 +50,9 @@ _WARNINGS_EN = (
         r"Nicht alles geprüft: (\d+) von (\d+) Absätzen sind unverändert \((.*)\)",
         r"Not everything was checked: \1 of \2 paragraphs are unchanged (\3)",
     ),
+    (r"Keine Absätze gesetzt: Das Modell hat.*", "No paragraphs were added: the model changed the text instead."),
+    (r"Keine Absätze gesetzt: Leere Antwort.*", "No paragraphs were added: the model returned an empty answer."),
+    (r"Keine Absätze gesetzt: (.*)", r"No paragraphs were added: \1"),
 )
 
 

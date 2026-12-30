@@ -4,7 +4,8 @@ Where keys can't be pressed for the user, or where that wouldn't be safe, the co
 text goes to the clipboard and the popup says so. docs/desktops.md explains the modes.
 
 --mode quick only opens the popup if there is something to decide. Otherwise it replaces the
-text by itself, and never takes the focus.
+text by itself, and never takes the focus. --mode format and both split the highlighted text
+into paragraphs, and always show the popup.
 """
 
 from __future__ import annotations
@@ -28,13 +29,14 @@ from .desktop.keys import Typer
 from .desktop.run import notify
 from .desktop.windows import Window
 from .diff_guard import ProofreadPlan
+from .html_preserve import corrected_html
 from .messages import error_text
 from .popup import preload_gtk, preset_loaders, run_gtk_popup
-from .review import Checked, Loader, check_loader
+from .review import Checked, Loader, add_format_loader, check_loader, format_loader, proofread_and_format_loader
 
 # Loading GTK takes roughly this long; do it while waiting for the modifier keys.
 _PRELOAD_MIN_SETTLE_MS = 150
-_MODES = ("selection", "field", "clipboard", "quick")
+_MODES = ("selection", "field", "clipboard", "quick", "format", "both")
 _COPY_TIMEOUT_MS = 520
 # The default of paste_delay_ms also covers a focus that is still moving. Once the window is
 # known to have it, this is enough. Any other value is what the user wants.
@@ -50,6 +52,8 @@ class Captured:
     touched: bool = False
     # Why pressing keys didn't work, if it was tried.
     why_not: str = ""
+    # The same text with its formatting, if the app offers that and it may be pasted there.
+    html: str = ""
 
 
 def _choose_typer(cfg: ProofreadConfig, desktop: Desktop, win: Window) -> tuple[Typer | None, str]:
@@ -135,13 +139,19 @@ def capture_text(
 ) -> Captured:
     """Get the text the user means. `while_settling` runs during a long enough settle time."""
     clipboard = desktop.clipboard
+
+    def html(*, primary: bool = False) -> str:
+        return "" if win.is_terminal else clipboard.html(primary=primary)
+
     if mode == "clipboard":
-        return Captured(clipboard.text(), replace=False)
+        return Captured(clipboard.text(), replace=False, html=html())
     if typer is None:
         # The highlighted text, or else what the user copied. The caller already made
         # sure that it isn't marked as a password.
         text = clipboard.text(primary=True)
-        return Captured(text if text.strip() else clipboard.text(), replace=False)
+        if text.strip():
+            return Captured(text, replace=False, html=html(primary=True))
+        return Captured(clipboard.text(), replace=False, html=html())
 
     if settle_ms > 0:
         settled = time.monotonic() + settle_ms / 1000.0
@@ -154,20 +164,22 @@ def capture_text(
 
     text, why_not = _copy_by_keys(desktop, win, mode, typer, timeout_ms=poll_timeout_ms)
     if text:
+        formatted = html()
         if mode != "field" and not win.is_terminal and text.endswith("\n"):
             # With nothing highlighted, VS Code and others copy the whole line. Pasting
             # would then add the line once more instead of replacing it.
             highlighted = clipboard.highlighted()
             if highlighted is not None and not _is_same(highlighted, text):
                 why_not = "Wahrscheinlich war nichts markiert, und das Programm hat die ganze Zeile kopiert."
-                return Captured(text, replace=False, touched=True, why_not=why_not)
+                return Captured(text, replace=False, touched=True, why_not=why_not, html=formatted)
         # What the mouse selects in a terminal is output, or it was typed already.
         # Pasting would only add it once more at the cursor.
-        return Captured(text, replace=not win.is_terminal, touched=True)
+        return Captured(text, replace=not win.is_terminal, touched=True, html=formatted)
     if not why_not:
         return Captured("", replace=True, touched=True)
     # The app ignored the shortcut, or the keys never arrived: use what is highlighted.
-    return Captured(clipboard.text(primary=True), replace=False, touched=True, why_not=why_not)
+    text = clipboard.text(primary=True)
+    return Captured(text, replace=False, touched=True, why_not=why_not, html=html(primary=True))
 
 
 def _lock_path() -> Path:
@@ -219,7 +231,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=_MODES,
         default="selection",
         help="selection: markierter Text; field: ganzes Eingabefeld; clipboard: Zwischenablage; "
-        "quick: markierter Text, sichere Korrekturen sofort und ohne Popup.",
+        "quick: markierter Text, sichere Korrekturen sofort und ohne Popup; "
+        "format: markierten Text nur in Absätze gliedern; both: korrigieren und gliedern.",
     )
     p.add_argument(
         "--settle-ms",
@@ -253,8 +266,14 @@ def _copy_notice(win: Window, why_not: str) -> str:
     return f"{notice}\n{why_not}" if why_not else notice
 
 
-def _copy_result(desktop: Desktop, win: Window, text: str, *, title: str = "Text kopiert", body: str = "") -> int:
-    if not desktop.clipboard.set_text(text):
+def _set_clipboard(clipboard: Clipboard, text: str, html: str) -> bool:
+    return clipboard.set_html(html, text) if html else clipboard.set_text(text)
+
+
+def _copy_result(
+    desktop: Desktop, win: Window, text: str, *, html: str = "", title: str = "Text kopiert", body: str = ""
+) -> int:
+    if not _set_clipboard(desktop.clipboard, text, html):
         notify(
             "Kopieren hat nicht geklappt",
             "Der korrigierte Text ging verloren, der ursprüngliche ist unverändert."
@@ -317,6 +336,7 @@ class _Job:
     captured: Captured
     guard: _ClipboardGuard
     why_not: str  # why the text can't be replaced
+    task: str = "check"  # check, format or both
 
     def is_back(self, *, kept_focus: bool) -> bool:
         """After the popup closed: whether the original window has the focus again."""
@@ -336,6 +356,10 @@ class _Job:
             return _MIN_PASTE_DELAY_S
         return max(_MIN_PASTE_DELAY_S, delay_ms / 1000.0)
 
+    def html_for(self, text: str) -> str:
+        """The original formatting with the corrected text, or empty: then paste plain text."""
+        return corrected_html(self.captured.html, self.captured.text, text) or "" if self.captured.html else ""
+
     def deselect(self) -> None:
         """Ctrl+A left the whole field highlighted, and the next key would replace all of it.
         Only call this while the original window has the focus."""
@@ -352,11 +376,12 @@ class _Job:
         desktop, win, typer, guard = self.desktop, self.win, self.typer, self.guard
         assert typer is not None
         verified = win.id is not None
+        html = self.html_for(text)
 
         # The clipboard must hold the correction when something goes wrong.
         def only_copy(title: str, body: str) -> int:
             guard.armed = False
-            return _copy_result(desktop, win, text, title=title, body=body)
+            return _copy_result(desktop, win, text, html=html, title=title, body=body)
 
         elsewhere = ("Fokus gewechselt, Korrektur kopiert", "Das Fenster ist nicht mehr aktiv. Mit Strg+V einfügen.")
         if not back:
@@ -374,7 +399,7 @@ class _Job:
                 return only_copy(*changed)
 
         guard.armed = verified
-        if not desktop.clipboard.set_text(text):
+        if not _set_clipboard(desktop.clipboard, text, html):
             return only_copy("Text kopiert", "Bitte mit Strg+V einfügen.")
         time.sleep(self.paste_delay_s())
         if _is_elsewhere(desktop, win):
@@ -397,6 +422,12 @@ class _Job:
         time.sleep(self.cfg.clipboard_restore_delay_ms / 1000.0)
         return 0
 
+    def loader(self) -> Loader:
+        text, cfg = self.captured.text, self.cfg
+        if self.task == "format":
+            return format_loader(text, cfg)
+        return proofread_and_format_loader(text, cfg) if self.task == "both" else check_loader(text, cfg)
+
     def review(self, load: Loader, *, recheck: bool = False) -> int:
         """Let the user decide in the popup. `recheck`: time has passed since the text was
         copied, so the user may have changed it, or may be in another window."""
@@ -408,8 +439,12 @@ class _Job:
                 load,
                 notice="" if captured.replace else _copy_notice(win, self.why_not or captured.why_not),
                 copies=not captured.replace,
-                make_loader=preset_loaders(captured.text, self.cfg),
-                current_preset=self.cfg.prompt_preset,
+                make_loader=preset_loaders(
+                    captured.text, self.cfg, proofread_and_format_loader if self.task == "both" else None
+                ),
+                # Without a check, no language was used, and each button starts one.
+                current_preset=None if self.task == "format" else self.cfg.prompt_preset,
+                add_format=lambda checked: add_format_loader(checked, self.cfg),
                 ui_language=self.cfg.ui_language,
             )
         except Exception as exc:
@@ -426,7 +461,7 @@ class _Job:
             return 0
         if not captured.replace or self.typer is None:
             desktop.windows.focus(win.id)
-            return _copy_result(desktop, win, result.text)
+            return _copy_result(desktop, win, result.text, html=self.html_for(result.text))
         # Losing the focus alone proves nothing: with focus-follows-mouse that happens
         # all the time. But the user may have switched to another tab or chat.
         back = self.is_back(kept_focus=result.kept_focus)
@@ -467,8 +502,10 @@ class _Job:
             return 0
         if not self.captured.replace or self.typer is None:
             keys = "Strg+Umschalt+V" if self.win.is_terminal else "Strg+V"
+            text = plan.apply()
             return _copy_result(
-                self.desktop, self.win, plan.apply(), title=f"{corrections} kopiert", body=f"Mit {keys} einfügen."
+                self.desktop, self.win, text, html=self.html_for(text),
+                title=f"{corrections} kopiert", body=f"Mit {keys} einfügen.",
             )
         # A window that can't be named may only be trusted where no window has a name.
         named = self.win.id is not None
@@ -483,7 +520,8 @@ def _needs_review(plan: ProofreadPlan) -> bool:
 
 def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> int:
     quick = args.mode == "quick"
-    mode = "selection" if quick else args.mode
+    task = args.mode if args.mode in ("format", "both") else "check"
+    mode = "selection" if quick or task != "check" else args.mode
     win = desktop.windows.active()
     if win.is_secret(cfg.blocked_apps):
         notify(
@@ -529,7 +567,7 @@ def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> 
             guard.restore()
         guard.armed = False
 
-        job = _Job(cfg, desktop, win, typer, mode, captured, guard, why_not)
+        job = _Job(cfg, desktop, win, typer, mode, captured, guard, why_not, task)
         text = captured.text
         if not text.strip():
             _nothing_found(desktop, mode, by_hand=typer is None, why_not=why_not)
@@ -543,7 +581,7 @@ def _check(cfg: ProofreadConfig, desktop: Desktop, args: argparse.Namespace) -> 
                 urgency="normal",
             )
             return 1
-        return job.quick() if quick else job.review(check_loader(text, cfg))
+        return job.quick() if quick else job.review(job.loader())
 
 
 def _hand_over(args: argparse.Namespace) -> bool:

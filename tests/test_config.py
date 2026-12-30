@@ -10,8 +10,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+from proofread.bench import CASES, ENGLISH_SAMPLES, SAMPLES
 from proofread.config import ConfigError, ProofreadConfig, config_path, load_config, parse_config
-from proofread.prompts import PRESETS
+from proofread.prompts import PRESETS, detect_language
 
 ENDPOINT = {
     "name": "server", "base_url": "http://127.0.0.1:18475/v1/", "model": "proofread", "api_key": "k",
@@ -146,6 +147,61 @@ class PromptTests(unittest.TestCase):
         config = parse_config({"prompt_preset": "de", "system_prompt": "Text."})
         self.assertEqual(config.system_prompt, PRESETS["de"])
         self.assertIn("system_prompt bleibt ungenutzt", config.warnings[0])
+
+    def test_android_has_the_same_instructions(self) -> None:
+        path = Path(__file__).parent.parent / "android/app/src/main/java/org/proofread/android/core/Prompts.kt"
+        if not path.is_file():  # the Nix package is built without it
+            self.skipTest("the Android sources are not here")
+        kotlin = path.read_text(encoding="utf-8")
+        for name, text in PRESETS.items():
+            self.assertIn(f'"""{text}"""', kotlin, name)
+
+
+class LanguageDetectionTests(unittest.TestCase):
+    def test_clear_texts(self) -> None:
+        for expected, texts in {
+            "en": (
+                "can you send me the file again", "teh server is runing again.", "im not sure its the best idea",
+                "I’m sure it’s fine", "Look at https://example.org/der/die/das, is that what you want?",
+            ),
+            "de": (
+                "Der Drucker laeuft wieder, ist aber sehr laut.", "ich weiß nicht ob er kommt",
+                "Die IT-Abteilung ist heute nicht da.", "i. d. R. ist das nicht so", "Siehe https://example.org/the/is/of, das ist es.",
+            ),
+            "de-en": (
+                "", "ok", "Hallo", "hello", "1234 !?", "HELLO THIS IS IT", "`this is the code of it`",
+                "ich hab den branch gemerged", "wir muessen das nochmal deployen", "Führ `ls` aus und dann ist es gut.",
+                "Er meinte nur: this is not my problem.", "Kannst du please the file schicken",
+                "please check the Rechnung for the Müller account", "Je ne sais pas si on va au restaurant",
+            ),
+        }.items():  # fmt: skip
+            for text in texts:
+                with self.subTest(text):
+                    self.assertEqual(detect_language(text), expected)
+
+    def test_the_texts_of_the_benchmark_never_get_a_wrong_language(self) -> None:
+        found = {"de": 0, "en": 0, "mix": 0}
+        for case in CASES:
+            with self.subTest(case.original):
+                language = detect_language(case.original)
+                self.assertIn(language, ("de-en", case.language))
+                found[case.language] += language == case.language
+        # Very short ones may stay undecided.
+        for language in ("de", "en"):
+            self.assertGreater(found[language], 0.6 * sum(case.language == language for case in CASES))
+        self.assertEqual({detect_language(text) for text, _ in SAMPLES}, {"de-en"})
+        self.assertEqual({detect_language(text) for text, _ in ENGLISH_SAMPLES}, {"en"})
+
+    def test_auto_is_a_choice_and_not_the_default(self) -> None:
+        self.assertEqual(ProofreadConfig().prompt_preset, "de-en")
+        config = parse_config({"prompt_preset": "auto"})
+        self.assertEqual((config.prompt_preset, config.system_prompt), ("auto", PRESETS["de-en"]))
+        english = config.for_text("This is the text.")
+        self.assertEqual((english.prompt_preset, english.system_prompt), ("en", PRESETS["en"]))
+        self.assertEqual(config.prompt_preset, "auto")
+        for data in ({"prompt_preset": "de"}, {"system_prompt": "Nur Kommas."}):
+            config = parse_config(data)
+            self.assertIs(config.for_text("This is the text."), config)
 
 
 if __name__ == "__main__":

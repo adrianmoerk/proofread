@@ -49,7 +49,7 @@ programs.proofread = {
 ```
 
 After the rebuild, **log out and in once**, so that you belong to the group that may
-read the server's key. Meanwhile the model is downloaded (2.6 GB). `proofread-llm-status`
+read the server's key. Meanwhile the model is downloaded (2.6 GB, or 4.2 GB for `"e4b"`). `proofread-llm-status`
 shows the progress, and the server starts by itself afterwards.
 
 ## Keybinds
@@ -61,6 +61,8 @@ Change them, for example to `"Ctrl+Alt+P"`, or to `null` for none:
 | `selection` | `"Super+P"` | review the selected text |
 | `field` | `"Super+Shift+P"` | review the whole text field |
 | `quick` | `"Super+Alt+P"` | correct the selected text at once, see [Quick apply](desktops.md#quick-apply) |
+| `format` | `null` | split the selected text into [paragraphs](desktops.md#paragraphs), for example `"Super+Ctrl+P"` |
+| `both` | `null` | correct the selected text and split it, for example `"Super+Ctrl+Shift+P"` |
 
 | Desktop | What to do |
 | --- | --- |
@@ -146,6 +148,7 @@ expects the server at its standard address. If you changed `port`, set `endpoint
 | Option of `services.proofread-llm` | Default | |
 | --- | --- | --- |
 | `backend` | `"cpu"` | `"vulkan"`, `"cuda"` or `"cpu"` |
+| `model` | `"e2b"` | Gemma 4 `"e2b"` or the larger `"e4b"`, see below |
 | `allowedUsers` | `[]` | who may use the server |
 | `package` | release for `backend` | your own llama.cpp, see below |
 | `port` | `18475` | on 127.0.0.1 only |
@@ -173,6 +176,22 @@ systemd.services.proofread-llm.environment.GGML_VK_VISIBLE_DEVICES = "1";
 
 `backend = "cuda"` includes NVIDIA's CUDA libraries, so it needs
 `nixpkgs.config.allowUnfree = true` and downloads 0.8 GB. Vulkan works on NVIDIA cards too.
+
+### Gemma 4 E4B on an NVIDIA card
+
+```nix
+services.proofread-llm.backend = "cuda";
+services.proofread-llm.model = "e4b";
+nixpkgs.config.allowUnfree = true; # for NVIDIA's CUDA libraries
+```
+
+`hardware.graphics.enable = true` is needed as well. After the rebuild the new model is
+downloaded, and corrections don't work until it is there. The model you had before stays in
+`/var/lib/proofread-llm/models`, so changing back is quick. Delete its directory there if
+you need the space. [hardware.md](hardware.md#gemma-4-e4b) has the sizes.
+
+The server belongs to this flake: your own config only sets these options, and the
+module takes care of the download, the key and the sandbox.
 
 ### Your own llama.cpp
 
@@ -203,6 +222,57 @@ blocks every connection from it to other addresses. Each request needs the key i
 sees no devices apart from the GPU. Only the separate download unit reaches the internet;
 it checks the model's SHA-256 before the server may load it.
 
+## The model in the Nix store
+
+`services.proofread-llm` downloads its model after the rebuild. If you want the rebuild to do it,
+so that the model is a part of the system like any package, there is a second module. It is
+optional and independent: another port, another service, and nothing of `services.proofread-llm`
+changes. You normally need only one of them, because each keeps its own model in memory.
+
+```nix
+# In the flake, beside or in place of proofread.nixosModules.default
+modules = [proofread.nixosModules.local-model];
+```
+
+```nix
+# In the system's config
+services.proofread-local-model.enable = true;
+```
+
+```nix
+# In Home Manager. For both servers, add osConfig.services.proofread-llm.clientEndpoint.
+programs.proofread.endpoints = [
+  {
+    name = "local-model";
+    base_url = "http://127.0.0.1:18478/v1";
+    model = "proofread";
+  }
+];
+```
+
+| Option of `services.proofread-local-model` | Default | |
+| --- | --- | --- |
+| `model` | `"e2b"` | `"e2b"` (2.6 GB) or `"e4b"` (4.2 GB) |
+| `port` | `18478` | on 127.0.0.1 only |
+| `contextSize` | `4096` | in tokens |
+| `threads` | llama.cpp decides | CPU threads |
+| `package` | `pkgs.llama-cpp` | runs on the CPU. For a GPU: `pkgs.llama-cpp.override {vulkanSupport = true;}`, or this flake's `llama-server-vulkan` or `llama-server-cuda`, and `hardware.graphics.enable = true` |
+
+| | `proofread-llm` | `proofread-local-model` |
+| --- | --- | --- |
+| Model | downloaded in the background, in `/var/lib` | downloaded by the rebuild, in the Nix store |
+| Access | only `allowedUsers`, with a key | every program on the computer, no key |
+| Extras | CPU if the GPU fails, warm-up, `proofread-llm-off` | none, it is a plain `llama-server` |
+
+On a computer with several users, take `proofread-llm`. Old models leave the disk with
+`nix-collect-garbage`. `journalctl -u proofread-local-model -b` shows the log of the service.
+
+Only the weights, for your own server (each build downloads gigabytes):
+
+```sh
+nix build github:adrianmoerk/proofread#gemma-4-e2b-model # or gemma-4-e4b-model
+```
+
 ## Without the modules
 
 ```sh
@@ -211,4 +281,6 @@ nix run github:adrianmoerk/proofread#screenshots -- DIR # draws the popup with m
 nix flake check github:adrianmoerk/proofread            # all tests, two of them in a VM
 ```
 
-`packages` also has `llama-server-vulkan`, `llama-server-cuda` and `llama-server-cpu`.
+`packages` also has `llama-server-vulkan`, `llama-server-cuda` and `llama-server-cpu`, and
+[the weights](#the-model-in-the-nix-store). `proofread setup-models` sets up a model without a
+module, see [config.md](config.md#guided-model-setup).

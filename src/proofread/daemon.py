@@ -4,7 +4,8 @@ It listens on a Unix socket that only its user can open. Every line is a JSON ob
 so is every reply: {"ok": true, ...} or {"ok": false, "error": KIND, "message": TEXT}.
 
   {"command": "ping"}
-  {"command": "trigger", "mode": "selection"}  also "field" and "quick". Optional:
+  {"command": "trigger", "mode": "selection"}  also "field", "quick", "format" and
+      "both". Optional:
       "activation_token", "settle_ms", "config". The reply comes at once, with the status
       "accepted", or "busy" if a check is open already, which then comes to the front.
   {"command": "check", "text": "..."}  Optional: "preset", "include_rewrites", "config".
@@ -21,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,10 +36,15 @@ import threading
 import traceback
 from typing import TYPE_CHECKING, Any, Callable, Iterator, TextIO
 
+try:
+    import fcntl
+except ImportError:  # Windows, where only the client part below is imported
+    fcntl = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from .config import ProofreadConfig
 
-TRIGGER_MODES = ("selection", "field", "quick")
+TRIGGER_MODES = ("selection", "field", "quick", "format", "both")
 _TOKEN = "XDG_ACTIVATION_TOKEN"
 _MAX_LINE = 4 * 1024 * 1024
 _CONNECT_TIMEOUT_S = 0.5
@@ -101,7 +106,7 @@ def send_daemon_request(
 
     A trigger takes the activation token of this process along, unless it has its own.
     """
-    if getattr(_inside, "trigger", False):
+    if getattr(_inside, "trigger", False) or fcntl is None:  # there is no daemon on Windows
         return None
     if payload.get("command") == "trigger" and "activation_token" not in payload and os.environ.get(_TOKEN):
         payload = {**payload, "activation_token": os.environ[_TOKEN]}

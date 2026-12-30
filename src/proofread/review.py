@@ -10,10 +10,21 @@ import threading
 import time
 from typing import Callable
 
-from .client import CancelToken, CompletionResult, Progress, proofread_with_fallback
+from .client import CancelToken, CompletionResult, Progress, ProofreadClientError, RequestCancelled, proofread_with_fallback
 from .config import ProofreadConfig
 from .dictionary import filter_plan_with_dictionary, load_personal_dictionary
-from .diff_guard import ProofreadPlan, build_plan, damerau_levenshtein, find_protected_spans, fold_german
+from .diff_guard import (
+    FORMAT_WARNING,
+    ProofreadPlan,
+    build_format_plan,
+    build_plan,
+    damerau_levenshtein,
+    find_protected_spans,
+    fold_german,
+    format_material,
+    merge_format_plan,
+)
+from .prompts import CUSTOM, FORMAT
 
 
 @dataclass(frozen=True)
@@ -22,6 +33,9 @@ class Checked:
 
     plan: ProofreadPlan
     meta: str
+    # The model's answer. None: it wasn't asked, because the text is too short to be split.
+    completion: CompletionResult | None = None
+    format_only: bool = False  # nobody looked at the spelling
 
 
 Loader = Callable[[CancelToken, Callable[[Progress], None]], Checked]
@@ -65,7 +79,94 @@ def check_loader(
         started = time.monotonic()
         completion = proofread_with_fallback(text, cfg, cancel=cancel, on_progress=on_progress)
         plan = plan_for(text, completion, dictionary=dictionary)
-        return Checked(plan, format_meta(completion, time.monotonic() - started))
+        return Checked(plan, format_meta(completion, time.monotonic() - started), completion)
+
+    return load
+
+
+def _ask_for_breaks(
+    text: str, cfg: ProofreadConfig, cancel: CancelToken, on_progress: Callable[[Progress], None]
+) -> tuple[ProofreadPlan, CompletionResult | None]:
+    """Where new paragraphs begin in `text`. Lists, code and short paragraphs are never sent."""
+    material = format_material(text)
+    if not material:
+        return build_format_plan(text, ""), None
+    # The cache of client.py tells the instructions apart, so both can answer the same paragraph.
+    completion = proofread_with_fallback(
+        material,
+        replace(cfg, prompt_preset=CUSTOM, system_prompt=FORMAT),  # "auto" must not replace it
+        cancel=cancel,
+        on_progress=on_progress,
+    )
+    plan = build_format_plan(text, completion.text)
+    if completion.warning:
+        plan = replace(plan, warning="\n".join(filter(None, (completion.warning, plan.warning))))
+    return plan, completion
+
+
+def format_loader(text: str, cfg: ProofreadConfig) -> Loader:
+    """Only split the text into paragraphs."""
+
+    def load(cancel: CancelToken, on_progress: Callable[[Progress], None]) -> Checked:
+        started = time.monotonic()
+        plan, completion = _ask_for_breaks(text, cfg, cancel, on_progress)
+        meta = format_meta(completion, time.monotonic() - started) if completion else ""
+        return Checked(plan, meta, completion, format_only=True)
+
+    return load
+
+
+def add_format_loader(checked: Checked, cfg: ProofreadConfig) -> Loader:
+    """Split what a check results in now into paragraphs, and add that to its changes.
+
+    If it fails, the check stays as it is, with a warning: its result must not get lost.
+    """
+
+    def load(cancel: CancelToken, on_progress: Callable[[Progress], None]) -> Checked:
+        started = time.monotonic()
+        plan = checked.plan
+        text = plan.apply()
+
+        def report(progress: Progress) -> None:
+            # Show the finished corrections, not how the same text is written once more.
+            fraction = progress.fraction if progress.phase == "writing" else 0.0
+            on_progress(Progress("starting" if progress.phase == "starting" else "writing", fraction, text))
+
+        try:
+            breaks, completion = _ask_for_breaks(text, cfg, cancel, report)
+        except RequestCancelled:
+            raise
+        except ProofreadClientError as exc:
+            breaks, completion = ProofreadPlan(text, text, [], warning=f"{FORMAT_WARNING}: {exc}"), None
+        meta = format_meta(completion, time.monotonic() - started) if completion else checked.meta
+        return replace(checked, plan=merge_format_plan(plan, breaks), meta=meta)
+
+    return load
+
+
+def proofread_and_format_loader(
+    text: str, cfg: ProofreadConfig, *, dictionary: str | os.PathLike[str] | None = None
+) -> Loader:
+    """Correct the text, then split the corrected text into paragraphs. One review for both.
+
+    Every change can be switched on and off alone. Corrections that start switched off are
+    not in the text that gets split.
+    """
+
+    def load(cancel: CancelToken, on_progress: Callable[[Progress], None]) -> Checked:
+        started = time.monotonic()
+        both = bool(format_material(text))
+
+        def first_half(progress: Progress) -> None:
+            on_progress(replace(progress, fraction=progress.fraction / 2) if progress.phase == "writing" else progress)
+
+        def second_half(progress: Progress) -> None:
+            on_progress(replace(progress, fraction=0.5 + progress.fraction / 2))
+
+        checked = check_loader(text, cfg, dictionary=dictionary)(cancel, first_half if both else on_progress)
+        checked = add_format_loader(checked, cfg)(cancel, second_half)
+        assert checked.completion is not None
+        return replace(checked, meta=format_meta(checked.completion, time.monotonic() - started))
 
     return load
 

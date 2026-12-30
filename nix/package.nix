@@ -39,6 +39,10 @@ in
         ../contrib
         ../docs/config.md
         ../nix/keybinds.nix
+        ../nix/local-model-module.nix
+        ../scripts/pins.env
+        ../scripts/setup-models.sh
+        ../scripts/install-windows.ps1
       ];
     };
 

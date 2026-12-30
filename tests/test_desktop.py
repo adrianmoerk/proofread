@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+from functools import partial
 import io
 import json
 import os
@@ -70,7 +71,16 @@ def clipboard_tool(state: FakeDesktop, name: str, args: list[str], data: bytes) 
         state.clipboard = {**state.clipboard, "types": [*state.clipboard["types"], SECRET_MARK]}
 
 
+def run_tool(state: FakeDesktop, argv: list[str], **options: object) -> object:
+    """Without the process that offers HTML together with plain text; test_html_clipboard.py has it."""
+    if argv[0] == sys.executable:
+        raise FileNotFoundError(argv[0])
+    return state.run(argv, **options)
+
+
 class DesktopTestCase(unittest.TestCase):
+    run_tool = staticmethod(run_tool)
+
     def setUp(self) -> None:
         self.enterContext(mock.patch.object(fake_desktop, "press", press))
         self.enterContext(mock.patch.object(fake_desktop, "clipboard_tool", clipboard_tool))
@@ -81,7 +91,7 @@ class DesktopTestCase(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         fake = FakeDesktop(directory, kind, *(tools or TOOLS[kind]), "notify-send", **state)
         self.enterContext(mock.patch.dict(os.environ, fake.patch, clear=True))
-        self.enterContext(mock.patch.object(run.subprocess, "run", fake.run))
+        self.enterContext(mock.patch.object(run.subprocess, "run", partial(self.run_tool, fake)))
         device = Path(directory) / "uinput"
         if uinput:
             device.touch()
@@ -1093,6 +1103,26 @@ class KeybindTests(DesktopTestCase):
                 self.assertIn(shortcut, text)
                 self.assertRegex(text, '--mode"? "?quick')
 
+    def test_every_desktop_gets_the_format_shortcuts(self) -> None:
+        for target, format_keys, both_keys in (
+            ("niri", "Mod+Ctrl+P ", "Mod+Ctrl+Shift+P "), ("hyprland", "SUPER CTRL, P, exec", "SUPER CTRL SHIFT, P, exec"),
+            ("sway", "Mod4+Ctrl+p exec", "Mod4+Ctrl+Shift+p exec"), ("kde", "Meta+Strg+P:", "Meta+Strg+Umschalt+P:"),
+            ("gnome", "<Super><Control>p", "<Super><Control><Shift>p"), ("x11", "Super+Ctrl+P:", "Super+Ctrl+Shift+P:"),
+        ):  # fmt: skip
+            with self.subTest(target):
+                self.fake("niri", "gsettings", gsettings={f"{keybinds._MEDIA_KEYS} custom-keybindings": "@as []"})
+                lines = keybinds.describe(target).splitlines()
+                for keys, mode in ((format_keys, "format"), (both_keys, "both")):
+                    if target == "gnome":  # the keys and the command are two settings
+                        self.assertTrue(any(keys in line and f"proofread-{mode}/" in line for line in lines))
+                    else:
+                        self.assertRegex(next(line for line in lines if keys in line), f'--mode"? "?{mode}')
+
+    def test_no_shortcut_is_used_twice(self) -> None:
+        self.fake("niri")
+        keys = [line.split()[0] for line in keybinds.describe("niri").splitlines() if "hotkey-overlay-title" in line]
+        self.assertEqual((len(keys), len(set(keys))), (5, 5))
+
     def test_nix_uses_the_same_titles(self) -> None:
         text = (Path(__file__).parent.parent / "nix/keybinds.nix").read_text(encoding="utf-8")
         for mode, title in keybinds._ACTIONS:
@@ -1112,7 +1142,7 @@ class DaemonTests(DesktopTestCase):
         return send, popup, code
 
     def test_it_takes_over(self) -> None:
-        for mode in ("selection", "field", "quick"):
+        for mode in ("selection", "field", "quick", "format", "both"):
             for status in ("accepted", "busy"):
                 send, popup, code = self.ask({"ok": True, "status": status}, "--mode", mode)
                 self.assertEqual(code, 0)

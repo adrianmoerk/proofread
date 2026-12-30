@@ -32,7 +32,7 @@
   sway = config.wayland.windowManager.sway;
   texts = import ./keybinds.nix {inherit lib;} {
     program = lib.getExe' cfg.package "proofread-desktop";
-    inherit (cfg.keybinds) selection field quick settleMs;
+    inherit (cfg.keybinds) selection field quick format both settleMs;
   };
 
   # Lua drops nil from tables, so "no key" has to be false.
@@ -64,6 +64,7 @@ in {
 
     promptPreset = mkOption {
       type = types.enum [
+        "auto"
         "de-en"
         "de"
         "en"
@@ -146,6 +147,18 @@ in {
           Keys that correct the selected text at once. The popup only opens if there is
           something to decide. `null` for none.
         '';
+      };
+      format = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "Super+Ctrl+P";
+        description = "Keys that split the selected text into paragraphs, without changing a word. `null` for none.";
+      };
+      both = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "Super+Ctrl+Shift+P";
+        description = "Keys that proofread the selected text and split it into paragraphs. `null` for none.";
       };
       settleMs = mkOption {
         type = types.ints.unsigned;

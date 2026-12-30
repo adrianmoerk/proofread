@@ -116,7 +116,10 @@ class ReportTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(bench.main(["--json"]), 0)
             self.assertEqual(self.stub.requests, [])
-        self.assertIn("wrong_applied", json.loads(out.getvalue())["total"])
+        data = json.loads(out.getvalue())
+        self.assertIn("wrong_applied", data["total"])
+        self.assertEqual((data["format"]["wrong_breaks"], data["format"]["changed_words"]), (0, 0))
+        self.assertEqual(data["format"]["found"], data["format"]["breaks"])
 
 
 if __name__ == "__main__":

@@ -334,8 +334,10 @@ def _payloads(text: str, endpoint: EndpointConfig, system_prompt: str) -> list[d
     llama = {**plain, "return_progress": True, "cache_prompt": True}  # llama-server
     if not endpoint.disable_thinking:
         return [llama, plain]
-    # Thinking costs seconds and can use up max_tokens. vLLM and llama-server know the
-    # first switch, Ollama only the second one.
+    # Thinking costs seconds and can use up max_tokens. llama-server and vLLM obey
+    # chat_template_kwargs. Ollama silently ignores that and only obeys reasoning_effort,
+    # where "none" is the same as "think": false in its own /api/chat. Newer versions of the
+    # other two know both. docs/config.md has the details.
     quiet = {**llama, "chat_template_kwargs": {"enable_thinking": False}}
     return [{**quiet, "reasoning_effort": "none"}, quiet, plain]
 
@@ -428,7 +430,8 @@ _CONTEXT_OVERFLOW = re.compile(
 )
 _PARAMETER_REJECTED = re.compile(
     r"(?:unknown|unrecognized|unsupported|unexpected|unbekannt\w*)(?! model)|extra (?:inputs|fields)|"
-    r"additional propert|not (?:permitted|supported)|does(?:n't| not) support|not a valid (?:parameter|field)",
+    r"additional propert|not (?:permitted|supported)|does(?:n't| not) support|not a valid (?:parameter|field)|"
+    r"invalid (?:think|reasoning) value",  # Ollama 0.12.3 doesn't know reasoning_effort "none"
     re.IGNORECASE,
 )
 
@@ -571,6 +574,8 @@ _VERBATIM = re.compile(
     re.MULTILINE,
 )
 
+_INDENT = re.compile(r"[ \t]*")
+
 
 @dataclass
 class _Part:
@@ -581,19 +586,31 @@ class _Part:
     answer: CompletionResult | None = None
 
     @property
+    def margin(self) -> str:
+        """The indentation that all lines share. Without it, "  - a\\n  - b" is still a flat list."""
+        return os.path.commonprefix([_INDENT.match(line)[0] for line in self.text.split("\n") if line.strip()])
+
+    @property
     def body(self) -> str:
-        return self.text.strip()
+        margin = self.margin
+        return "\n".join(line.removeprefix(margin) if line.strip() else line for line in self.text.split("\n")).strip()
 
     @property
     def indent(self) -> str:
         return self.text[: len(self.text) - len(self.text.lstrip())]
+
+    def indented(self, answer: str) -> str:
+        """The answer to `body` with the indentation of the original."""
+        margin = self.margin
+        first, *others = answer.split("\n")
+        return self.indent + "\n".join([first, *(margin + line if line.strip() else line for line in others)])
 
     @property
     def result(self) -> str:
         """Models drop the space around a text, so it always comes from the original."""
         if self.answer is None:
             return self.text
-        return self.indent + self.answer.text + self.text[len(self.text.rstrip()) :]
+        return self.indented(self.answer.text) + self.text[len(self.text.rstrip()) :]
 
 
 def split_paragraphs(text: str) -> list[_Part]:
@@ -658,7 +675,7 @@ def _check_paragraphs(
         phase = "writing" if done and progress.phase == "reading" else progress.phase
         share = progress.fraction * len(part.text) if progress.phase == "writing" else 0
         fraction = (before + share) / total if phase == "writing" else progress.fraction
-        report(Progress(phase, fraction, done + part.indent + progress.text if progress.text else done))
+        report(Progress(phase, fraction, done + part.indented(progress.text) if progress.text else done))
 
     for part in parts:
         token.raise_if_cancelled()
@@ -741,7 +758,10 @@ def proofread_with_fallback(
 
     A text with several paragraphs is sent one paragraph at a time. If the servers fail in
     the middle, the result has the finished ones, and `warning` says what is missing.
+
+    To ask one certain server, pass a config with only that one in `endpoints`.
     """
+    config = config.for_text(text)  # the whole text, so all paragraphs get the same instruction
     if not config.endpoints:
         raise ProofreadClientError("In config.json steht kein Server (endpoints).", kind="not-set-up")
     token = cancel or CancelToken()

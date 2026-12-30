@@ -1,4 +1,4 @@
-"""Binds Super+P, Super+Shift+P and Super+Alt+P to proofread-desktop, for each desktop in its own way.
+"""Binds Super+P and its variants to proofread-desktop, for each desktop in its own way.
 
 Rules for touching someone else's configuration: our bindings go into a file of our own,
 the main config gets one include line, only after the user agreed, with a backup, and it
@@ -25,12 +25,15 @@ from .popup import APP_ID
 TARGETS = ("niri", "hyprland", "sway", "kde", "gnome", "x11")
 Confirm = Callable[[str], bool]
 
-# (mode, title), for Super+P, Super+Shift+P and Super+Alt+P. nix/keybinds.nix has the same.
+# (mode, title), for Super with P, Shift+P, Alt+P, Ctrl+P and Ctrl+Shift+P. nix/keybinds.nix has the same.
 _ACTIONS = (
     ("selection", "Schreibprüfung: markierter Text"),
     ("field", "Schreibprüfung: ganzes Eingabefeld"),
     ("quick", "Schreibprüfung: markierten Text sofort korrigieren"),
+    ("format", "Schreibprüfung: markierten Text in Absätze gliedern"),
+    ("both", "Schreibprüfung: markierten Text korrigieren und gliedern"),
 )
+KEYS = "Super+P, Super+Shift+P, Super+Alt+P, Super+Ctrl+P und Super+Ctrl+Shift+P"
 _WIDTH, _HEIGHT = 780, 540
 _MARK = "Von „proofread setup-keybinds“ geschrieben. Änderungen hier gehen beim nächsten Mal verloren."
 
@@ -97,7 +100,9 @@ def _niri(env: Mapping[str, str]) -> Include:
     binds = "\n".join(
         f"    {keys} repeat=false hotkey-overlay-title={_quoted(title)} "
         f"{{ spawn {' '.join(_quoted(arg) for arg in _argv(mode))}; }}"
-        for keys, (mode, title) in zip(("Mod+P", "Mod+Shift+P", "Mod+Alt+P"), _ACTIONS)
+        for keys, (mode, title) in zip(
+            ("Mod+P", "Mod+Shift+P", "Mod+Alt+P", "Mod+Ctrl+P", "Mod+Ctrl+Shift+P"), _ACTIONS, strict=True
+        )
     )
     regex = APP_ID.replace(".", r"\.")
     content = (
@@ -118,10 +123,11 @@ def _hyprland(env: Mapping[str, str]) -> Include:
     folder = _config_home(env) / "hypr"
     commands = [(title, shlex.join(_argv(mode))) for mode, title in _ACTIONS]
     regex = "^(" + APP_ID.replace(".", r"\.") + ")$"
-    after = "Frühere Belegungen von Super+P, Super+Shift+P und Super+Alt+P werden damit aufgehoben."
+    after = f"Frühere Belegungen von {KEYS} werden damit aufgehoben."
     if (folder / "hyprland.lua").exists():  # since 0.55
         lines = [f"-- {_MARK}"]
-        for keys, (title, command) in zip(("SUPER + P", "SUPER + SHIFT + P", "SUPER + ALT + P"), commands):
+        shortcuts = ("SUPER + P", "SUPER + SHIFT + P", "SUPER + ALT + P", "SUPER + CTRL + P", "SUPER + CTRL + SHIFT + P")
+        for keys, (title, command) in zip(shortcuts, commands, strict=True):
             lines += [
                 f'hl.unbind("{keys}")',
                 f'hl.bind("{keys}", hl.dsp.exec_cmd({_quoted(command)}), {{ description = {_quoted(title)} }})',
@@ -133,7 +139,8 @@ def _hyprland(env: Mapping[str, str]) -> Include:
         main, own, line, comment = folder / "hyprland.lua", folder / "proofread.lua", 'require("proofread")', "--"
     else:
         lines = [f"# {_MARK}"]
-        for keys, (_title, command) in zip(("SUPER, P", "SUPER SHIFT, P", "SUPER ALT, P"), commands):
+        shortcuts = ("SUPER, P", "SUPER SHIFT, P", "SUPER ALT, P", "SUPER CTRL, P", "SUPER CTRL SHIFT, P")
+        for keys, (_title, command) in zip(shortcuts, commands, strict=True):
             lines += [f"unbind = {keys}", f"bind = {keys}, exec, {command}"]
         if (_version(["hyprctl", "version"]) or (0, 54)) < (0, 53):
             lines += [f"windowrule = {rule}, class:{regex}" for rule in ("float", f"size {_WIDTH} {_HEIGHT}", "center")]
@@ -151,7 +158,9 @@ def _sway(env: Mapping[str, str]) -> Include:
     regex = APP_ID.replace(".", r"\.")
     binds = "\n".join(
         f"bindsym --no-warn --no-repeat {keys} exec {shlex.join(_argv(mode))}"
-        for keys, (mode, _title) in zip(("Mod4+p", "Mod4+Shift+p", "Mod4+Mod1+p"), _ACTIONS)
+        for keys, (mode, _title) in zip(
+            ("Mod4+p", "Mod4+Shift+p", "Mod4+Mod1+p", "Mod4+Ctrl+p", "Mod4+Ctrl+Shift+p"), _ACTIONS, strict=True
+        )
     )
     rule = f'for_window [app_id="^{regex}$"] floating enable, resize set {_WIDTH} {_HEIGHT}'
     own, main = folder / "proofread.conf", folder / "config"
@@ -212,7 +221,7 @@ def _apply_include(plan: Include, confirm: Confirm) -> int:
         shutil.copyfile(plan.main, backup)
         with plan.main.open("a", encoding="utf-8") as config:
             newline = "" if (before[plan.main] or b"\n").endswith(b"\n") else "\n"
-            config.write(f"{newline}\n{plan.comment} proofread: Super+P, Super+Shift+P und Super+Alt+P\n{plan.line}\n")
+            config.write(f"{newline}\n{plan.comment} proofread: {KEYS}\n{plan.line}\n")
         print(f"Ergänzt: {plan.main} (vorher: {backup})")
     if was_valid and not is_valid():
         for path, content in before.items():
@@ -251,7 +260,8 @@ def _gnome_changes() -> list[tuple[str, str, str | list[str]]]:
     """(schema, key, new value) of everything that isn't set yet."""
     wanted: list[tuple[str, str, str | list[str]]] = []
     paths = []
-    for keys, (mode, title) in zip(("<Super>p", "<Super><Shift>p", "<Super><Alt>p"), _ACTIONS):
+    shortcuts = ("<Super>p", "<Super><Shift>p", "<Super><Alt>p", "<Super><Control>p", "<Super><Control><Shift>p")
+    for keys, (mode, title) in zip(shortcuts, _ACTIONS, strict=True):
         path = f"{_CUSTOM_PATH}proofread-{mode}/"
         paths.append(path)
         schema = f"{_MEDIA_KEYS}.custom-keybinding:{path}"
@@ -334,9 +344,11 @@ def _describe_kde() -> str:
     # at login and may write its own state over it, so editing the file isn't reliable.
     commands = "\n".join(
         f"   {keys}:  {shlex.join(_argv(mode))}"
-        for keys, (mode, _t) in zip(("Meta+P", "Meta+Umschalt+P", "Meta+Alt+P"), _ACTIONS)
+        for keys, (mode, _t) in zip(
+            ("Meta+P", "Meta+Umschalt+P", "Meta+Alt+P", "Meta+Strg+P", "Meta+Strg+Umschalt+P"), _ACTIONS, strict=True
+        )
     )
-    return f"""KDE Plasma übernimmt Kürzel nur aus den Systemeinstellungen zuverlässig. Dreimal, für jedes Kürzel:
+    return f"""KDE Plasma übernimmt Kürzel nur aus den Systemeinstellungen zuverlässig. Für jedes Kürzel:
 
 1. Systemeinstellungen → Tastatur → Kurzbefehle → Neu hinzufügen → Befehl oder Skript
 2. Den Befehl eintragen und ihm die Taste geben:
@@ -348,18 +360,22 @@ def _describe_kde() -> str:
 
 
 def _describe_generic() -> str:
-    selection, field, quick = (shlex.join(_argv(mode)) for mode, _title in _ACTIONS)
-    return f"""In den Tastatur-Einstellungen des Desktops drei eigene Kürzel anlegen:
+    selection, field, quick, format_, both = (shlex.join(_argv(mode)) for mode, _title in _ACTIONS)
+    return f"""In den Tastatur-Einstellungen des Desktops eigene Kürzel anlegen:
 
-   Super+P:        {selection}
-   Super+Shift+P:  {field}
-   Super+Alt+P:    {quick}
+   Super+P:             {selection}
+   Super+Shift+P:       {field}
+   Super+Alt+P:         {quick}
+   Super+Ctrl+P:        {format_}
+   Super+Ctrl+Shift+P:  {both}
 
 i3 (~/.config/i3/config):
 
 bindsym Mod4+p exec --no-startup-id {selection}
 bindsym Mod4+Shift+p exec --no-startup-id {field}
 bindsym Mod4+Mod1+p exec --no-startup-id {quick}
+bindsym Mod4+Ctrl+p exec --no-startup-id {format_}
+bindsym Mod4+Ctrl+Shift+p exec --no-startup-id {both}
 for_window [class="^{APP_ID.replace(".", chr(92) + ".")}$"] floating enable
 """
 

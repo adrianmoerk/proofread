@@ -6,16 +6,15 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 import difflib
 import re
-from typing import Callable
+from typing import Callable, Sequence
 
-from .client import Progress
-from .config import ProofreadConfig
+from .client import CompletionResult, Progress
+from .config import EndpointConfig, ProofreadConfig
 from .dictionary import add_to_personal_dictionary
 from .diff_guard import Hunk, ProofreadPlan, apply_hunks
 from .i18n import set_language, t
 from .messages import hunk_category, hunk_explanation, hunk_label
-from .prompts import PRESETS
-from .review import Loader, LoadTask, check_loader
+from .review import Checked, Loader, LoadTask, add_format_loader, check_loader, format_loader, format_model
 
 APP_ID = "org.proofread.popup"  # window rules and find_popup() match it
 
@@ -220,6 +219,9 @@ def _visible_token(text: str) -> str:
 
 def hunk_parts(h: Hunk) -> tuple[str, str]:
     """What the hunk list shows as (before, after)."""
+    if h.reason == "paragraph-break" and not h.new_text.strip():
+        left, right = h.context_before.split()[-1:], h.context_after.split()[:1]
+        return " ".join(left + right), " ".join([*left, "↵↵" if h.new_text == "\n\n" else _visible_token(h.new_text), *right])
     if not h.orig_text:
         anchor = h.context_before.split()
         tail_word = anchor[-1] if anchor else "…"
@@ -429,13 +431,52 @@ def preload_gtk() -> None:
         pass  # run_gtk_popup reports the real error
 
 
-def preset_loaders(text: str, cfg: ProofreadConfig) -> Callable[[str], Loader]:
-    """For `make_loader`: check the same text again with another preset."""
+def endpoint_labels(endpoints: Sequence[EndpointConfig]) -> list[str]:
+    """What the popup calls each server: its model, and its name if others have the same model."""
+    models = [format_model(ep.model) for ep in endpoints]
+    labels = [f"{model} · {ep.name}" if models.count(model) > 1 else model for ep, model in zip(endpoints, models)]
+    return [label if len(label) <= 28 else f"{label[:27]}…" for label in labels]
 
-    def make_loader(preset: str) -> Loader:
-        return check_loader(text, replace(cfg, prompt_preset=preset, system_prompt=PRESETS[preset]))
 
-    return make_loader
+def used_endpoint(endpoints: Sequence[EndpointConfig], completion: CompletionResult) -> int | None:
+    """Which server gave this answer. Without names, two models of one server share theirs."""
+    named = [i for i, ep in enumerate(endpoints) if ep.name == completion.endpoint_name]
+    return next((i for i in named if endpoints[i].model == completion.model), named[0] if named else None)
+
+
+class RecheckLoaders:
+    """For `make_loader`: check the same text again with another preset or another server.
+
+    With `endpoint`, only that server is asked: whoever chose a model must not silently get
+    the answer of another one.
+    """
+
+    def __init__(
+        self, text: str, cfg: ProofreadConfig, load: Callable[[str, ProofreadConfig], Loader] | None = None
+    ) -> None:
+        self._text = text
+        self._cfg = cfg
+        self._load = load
+
+    @property
+    def endpoints(self) -> tuple[EndpointConfig, ...]:
+        return tuple(self._cfg.endpoints)
+
+    def _config(self, endpoint: EndpointConfig | None) -> ProofreadConfig:
+        return self._cfg if endpoint is None else replace(self._cfg, endpoints=[endpoint])
+
+    def __call__(self, preset: str | None, endpoint: EndpointConfig | None = None) -> Loader:
+        """No preset: the text was only split into paragraphs so far, and that is done again."""
+        cfg = self._config(endpoint)
+        if preset is None:
+            return format_loader(self._text, cfg)
+        return (self._load or check_loader)(self._text, cfg.with_preset(preset))
+
+    def add_format(self, checked: Checked, endpoint: EndpointConfig) -> Loader:
+        return add_format_loader(checked, self._config(endpoint))
+
+
+preset_loaders = RecheckLoaders
 
 
 def run_gtk_popup(
@@ -447,14 +488,16 @@ def run_gtk_popup(
     task: LoadTask | None = None,
     make_loader: Callable[[str], Loader] | None = None,
     current_preset: str | None = None,
+    add_format: Callable[[Checked], Loader] | None = None,
     ui_language: str = "auto",
 ) -> PopupResult:
     """Open the popup at once, load in the background, and return what the user accepted.
 
     `task` is `load` if it is running already. With `make_loader`, the user can switch to
-    another preset. The result has no text if the user cancelled, if there was nothing to
-    change, or after an error that the popup already showed. Raises if the window can't be
-    opened at all.
+    another preset, or with several servers to another model if it is a RecheckLoaders, and
+    with `add_format` split the text into paragraphs. The result has no text if the user
+    cancelled, if there was nothing to change, or after an error that the popup already
+    showed. Raises if the window can't be opened at all.
     """
     task = task or LoadTask(load).start()
     try:
@@ -464,7 +507,14 @@ def run_gtk_popup(
         except (ImportError, ValueError) as exc:  # ValueError: the GTK 4 typelib is missing
             raise RuntimeError(f"GTK 4 oder PyGObject fehlt: {exc}") from exc
         return run(
-            original, load, task, notice=notice, copies=copies, make_loader=make_loader, current_preset=current_preset
+            original,
+            load,
+            task,
+            notice=notice,
+            copies=copies,
+            make_loader=make_loader,
+            current_preset=current_preset,
+            add_format=add_format,
         )
     finally:
         task.cancel()

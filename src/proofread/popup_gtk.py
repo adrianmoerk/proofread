@@ -19,7 +19,8 @@ if (Gtk.get_major_version(), Gtk.get_minor_version()) < (4, 12):
     raise ImportError(f"GTK 4.12 oder neuer wird gebraucht, hier ist {Gtk.get_major_version()}.{Gtk.get_minor_version()}")
 
 from .client import Progress  # noqa: E402
-from .diff_guard import ProofreadPlan  # noqa: E402
+from .config import EndpointConfig  # noqa: E402
+from .diff_guard import ProofreadPlan, format_material  # noqa: E402
 from .i18n import t  # noqa: E402
 from .messages import error_text, hunk_explanation, hunk_label, warning_text  # noqa: E402
 from .popup import (  # noqa: E402
@@ -31,13 +32,16 @@ from .popup import (  # noqa: E402
     build_preview_segments,
     build_stream_segments,
     can_apply_unseen,
+    endpoint_labels,
     format_apply,
     format_count,
     format_held_back,
     format_progress,
     hunk_parts,
     selected_preview_offset,
+    used_endpoint,
 )
+from .prompts import AUTO, detect_language  # noqa: E402
 from .review import Checked, Loader, LoadTask  # noqa: E402
 from .theme import DARK, LIGHT, Palette, css, is_dark  # noqa: E402
 
@@ -93,13 +97,17 @@ def _set_button_text(button: Gtk.Button, text: str) -> None:
 _styles: dict[Gdk.Display, tuple[Gtk.CssProvider, Palette]] = {}
 
 
+# As low as the title next to it, or the window would have to be higher.
+_ENDPOINT_CSS = ".proofread-endpoint > button { padding: 0 8px; min-height: 20px; font-size: 12px; }"
+
+
 def _style_display(display: Gdk.Display, palette: Palette) -> None:
     provider, shown = _styles.get(display, (None, None))
     if provider is None:
         provider = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     if shown != palette:
-        provider.load_from_string(css(palette))
+        provider.load_from_string(css(palette) + _ENDPOINT_CSS)
         _styles[display] = (provider, palette)
 
 
@@ -117,17 +125,27 @@ class ProofreadPopup:
         copies: bool = False,
         make_loader: Callable[[str], Loader] | None = None,
         current_preset: str | None = None,
+        add_format: Callable[[Checked], Loader] | None = None,
     ) -> None:
         self.original = original.replace("\r\n", "\n")
         self.result: str | None = None
         self.view = "loading"
         self.state: PopupState | None = None
         self.kept_focus = False
-        self.preset = current_preset
+        # "auto" has no button of its own: the one of the language it found is pressed.
+        self.preset = detect_language(original) if current_preset == AUTO else current_preset
+        # The servers to choose from. With a single one there is nothing to show.
+        endpoints = getattr(make_loader, "endpoints", ())
+        self._endpoints: tuple[EndpointConfig, ...] = endpoints if len(endpoints) > 1 else ()
+        self.endpoint = 0  # the one on screen: chosen, or the one that answered
+        self._chosen: EndpointConfig | None = None  # None: the first one that is up
         self.apply_when_ready = False  # Enter was pressed before there was a result
         self._load = load
         self._task = task
         self._make_loader = make_loader
+        # Short texts have no use for paragraphs, so the button isn't even there.
+        self._add_format = add_format if format_material(self.original) else None
+        self._checked: Checked | None = None
         self._notice = notice
         self._copies = copies
         self._was_active = False
@@ -184,6 +202,9 @@ class ProofreadPopup:
         header.append(self._pill)
         self._meta = _label("", "proofread-dim", hexpand=True, halign=Gtk.Align.END)
         header.append(self._meta)
+        self._endpoint_menu: Gtk.DropDown | None = None
+        if self._endpoints:
+            header.append(self._build_endpoint_menu())
         root.append(header)
 
         self._banner = _label("", "proofread-banner", xalign=0.0, wrap=True)
@@ -196,6 +217,26 @@ class ProofreadPopup:
         self._stack.add_named(self._build_error(), "error")
         root.append(self._stack)
         root.append(self._build_footer())
+
+    def _build_endpoint_menu(self) -> Gtk.Widget:
+        menu = self._endpoint_menu = Gtk.DropDown.new_from_strings(endpoint_labels(self._endpoints))
+        # The open list shows whole names. The button gives way, so the header fits the window.
+        menu.set_list_factory(menu.get_factory())
+        short = Gtk.SignalListItemFactory()
+        short.connect("setup", lambda _f, item: item.set_child(_label(xalign=0.0, ellipsize=Pango.EllipsizeMode.END)))
+        short.connect("bind", lambda _f, item: item.get_child().set_text(item.get_item().get_string()))
+        menu.set_factory(short)
+        menu.set_focusable(False)
+        menu.set_tooltip_text(t("endpoint.tooltip"))
+        menu.connect("notify::selected", lambda menu, _property: self.switch_endpoint(menu.get_selected()))
+        menu.add_css_class("proofread-endpoint")
+        box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        box.append(menu)
+        box.append(_label("m", "proofread-key", valign=Gtk.Align.CENTER))
+        return box
+
+    def _endpoint_menu_open(self) -> bool:
+        return self._endpoint_menu is not None and self._endpoint_menu.get_first_child().get_active()
 
     def _framed(self, child: Gtk.Widget, min_height: int) -> Gtk.ScrolledWindow:
         scroll = Gtk.ScrolledWindow(child=child, vexpand=True, min_content_height=min_height)
@@ -304,6 +345,8 @@ class ProofreadPopup:
         keys.append(_hint("e", text=t("hint.edit")))
         keys.append(_hint("i", text=t("hint.ignore")))
         keys.append(_hint("r", text=t("hint.rerun")))
+        if self._add_format is not None:
+            keys.append(_hint("f", text=t("hint.format")))
         self._key_status = _label(
             "", "proofread-dim", hexpand=True, halign=Gtk.Align.END, ellipsize=Pango.EllipsizeMode.END
         )
@@ -321,9 +364,7 @@ class ProofreadPopup:
         return page, title, body
 
     def _build_clean(self) -> Gtk.Widget:
-        page, title, body = self._build_message("✓", "proofread-tick")
-        title.set_text(t("clean.title"))
-        body.set_text(t("clean.body"))
+        page, self._clean_title, self._clean_body = self._build_message("✓", "proofread-tick")
         return page
 
     def _build_error(self) -> Gtk.Widget:
@@ -353,6 +394,9 @@ class ProofreadPopup:
                 self._preset_buttons[preset] = button
                 presets.append(button)
             footer.append(presets)
+        self._format_button = _button("¶", "f", self.format)  # a word would make the window wider
+        self._format_button.set_tooltip_text(t("button.format.tooltip"))
+        footer.append(self._format_button)
         footer.append(Gtk.Box(hexpand=True))
         # While loading: what Enter would do, or that it was pressed already.
         self._queue_hint = _hint("Enter", text=t("loading.queue_hint"))
@@ -373,6 +417,7 @@ class ProofreadPopup:
         self._stack.set_visible_child_name(view)
         self._pill.set_visible(view == "review")
         self._main_button.set_visible(view != "loading")
+        self._format_button.set_visible(self._can_format())
         _set_button_text(self._cancel_button, t("button.close" if view in ("clean", "error") else "button.cancel"))
         self._cancel_button.set_visible(view != "clean")
         self._show_status("")
@@ -445,11 +490,20 @@ class ProofreadPopup:
             self._waiting.scroll_mark_onscreen(self._written_mark)
 
     def show_checked(self, checked: Checked) -> None:
+        self._checked = checked
         plan = self._plan = checked.plan
+        if self._endpoint_menu is not None and self._chosen is None and checked.completion is not None:
+            used = used_endpoint(self._endpoints, checked.completion)
+            if used is not None:
+                self.endpoint = used  # first, so that this isn't taken for a choice of the user
+                self._endpoint_menu.set_selected(used)
         self.state = PopupState(plan=plan, meta_label=checked.meta) if plan.has_changes or plan.suspicious else None
         self.apply_when_ready = self.apply_when_ready and can_apply_unseen(plan)
         if self.state is None:
             self._meta.set_text(checked.meta)
+            kind = "clean.format" if checked.format_only else "clean"
+            self._clean_title.set_text(t(f"{kind}.title"))
+            self._clean_body.set_text(t(f"{kind}.body"))
             # Stays open until a key or click: if it closed by itself, an Enter meant
             # for it could send a message or run a command in the window below.
             self._show("clean")
@@ -517,7 +571,8 @@ class ProofreadPopup:
         if self._rows:
             row = self._rows[state.selected_index][0]
             self._list.select_row(row)
-            row.grab_focus()
+            if not self._endpoint_menu_open():
+                row.grab_focus()
         self._syncing = False
         self._refresh_preview()
 
@@ -591,6 +646,21 @@ class ProofreadPopup:
 
     def rerun(self) -> None:
         """Ask again. An answer that isn't there yet is dropped."""
+        self._start(self._load)
+
+    def _can_format(self) -> bool:
+        return self._add_format is not None and self.view in ("review", "clean")
+
+    def format(self) -> None:
+        """Split the text into paragraphs, and keep the changes as they are switched now."""
+        if self._can_format() and self._checked is not None:
+            self._commit_edit()
+            if self._chosen is not None:
+                self._start(self._make_loader.add_format(self._checked, self._chosen))
+            else:
+                self._start(self._add_format(self._checked))
+
+    def _start(self, load: Loader) -> None:
         if self._task is not None:
             self._task.cancel()
         self._discard_edit()
@@ -600,17 +670,28 @@ class ProofreadPopup:
         self._show_stream("")
         self.show_loading(Progress("asking"), 0.0)
         self._update_queued()
-        self._task = LoadTask(self._load).start()
+        self._task = LoadTask(load).start()
         GLib.timeout_add(_POLL_MS, self._poll, self._task)
 
     def switch_preset(self, preset: str) -> None:
         """Check again as another language. The preset in use needs no second check."""
         if self._make_loader is not None and preset != self.preset:
             self.preset = preset
-            self._load = self._make_loader(preset)
+            # Any function of the preset will do, as long as there are no servers to choose from.
+            self._load = self._make_loader(preset, self._chosen) if self._chosen else self._make_loader(preset)
             self.rerun()
         for name, button in self._preset_buttons.items():
             button.set_active(name == self.preset)
+
+    def switch_endpoint(self, index: int) -> None:
+        """Check again with only this server. The one that is shown needs no second check."""
+        if index == self.endpoint or not 0 <= index < len(self._endpoints):
+            return
+        self.endpoint = index
+        self._chosen = self._endpoints[index]
+        self._endpoint_menu.set_selected(index)
+        self._load = self._make_loader(self.preset, self._chosen)
+        self.rerun()
 
     # ----- actions -----
 
@@ -777,6 +858,11 @@ class ProofreadPopup:
 
     def handle_key(self, keyval: int, modifiers: Gdk.ModifierType = Gdk.ModifierType(0)) -> bool:
         ctrl = bool(modifiers & Gdk.ModifierType.CONTROL_MASK)
+        if self._endpoint_menu_open():
+            # The open list gets the key. If that closes it, the key repeat must not do more.
+            self._enter_held = self._enter_held or keyval in _ENTER_KEYS
+            self._escape_held = self._escape_held or keyval == Gdk.KEY_Escape
+            return False
         if self._entry is not None:
             return self._handle_edit_key(keyval)
         if keyval in (Gdk.KEY_Escape, Gdk.KEY_q):
@@ -798,10 +884,17 @@ class ProofreadPopup:
         if keyval in _PRESET_KEYS and self._make_loader is not None and not ctrl:
             self.switch_preset(_PRESET_KEYS[keyval])
             return True
+        if keyval == Gdk.KEY_m and self._endpoint_menu is not None and not ctrl:
+            # Not with its "activate" signal: that waits a moment, and the next keys would go astray.
+            self._endpoint_menu.get_first_child().set_active(True)
+            return True
         if self.view == "loading":
             return True  # keys typed too early must not change anything
         if keyval == Gdk.KEY_r and not ctrl:
             self.rerun()
+            return True
+        if keyval == Gdk.KEY_f and not ctrl and self._can_format():
+            self.format()
             return True
         state = self.state
         if self.view != "review" or state is None:
@@ -885,6 +978,7 @@ def run(
     copies: bool,
     make_loader: Callable[[str], Loader] | None = None,
     current_preset: str | None = None,
+    add_format: Callable[[Checked], Loader] | None = None,
 ) -> PopupResult:
     app = make_app()
     popups: list[ProofreadPopup] = []
@@ -899,6 +993,7 @@ def run(
             copies=copies,
             make_loader=make_loader,
             current_preset=current_preset,
+            add_format=add_format,
         )
         popups.append(popup)
         popup.window.present()

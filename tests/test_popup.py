@@ -14,7 +14,7 @@ from unittest import mock
 
 from proofread import i18n, popup_cli
 from proofread.client import CancelToken, CompletionResult, Progress, ProofreadClientError
-from proofread.config import ProofreadConfig
+from proofread.config import EndpointConfig, ProofreadConfig
 from proofread.desktop.windows import Window, Windows
 from proofread.dictionary import default_dictionary_path
 from proofread.diff_guard import Hunk, ProofreadPlan, build_plan
@@ -26,6 +26,7 @@ from proofread.popup import (
     build_preview_segments,
     build_stream_segments,
     can_apply_unseen,
+    endpoint_labels,
     format_apply,
     format_count,
     format_held_back,
@@ -33,6 +34,7 @@ from proofread.popup import (
     format_hunk_label,
     format_progress,
     preset_loaders,
+    used_endpoint,
 )
 from proofread.prompts import PRESETS
 from proofread.review import build_streaming_plan, check_loader
@@ -294,6 +296,42 @@ class PopupStateTests(unittest.TestCase):
             segments = build_stream_segments(text, answer[:end])
             self.assertEqual("".join(part for part, tag in segments if tag != "pending"), answer[:end])
         self.assertNotIn("pending", [tag for _, tag in segments])
+
+
+class EndpointTests(unittest.TestCase):
+    SMALL = EndpointConfig("lokal", "http://127.0.0.1:1/v1", "gemma4:e2b")
+    LARGE = EndpointConfig("lokal", "http://127.0.0.1:1/v1", "gemma4:e4b")
+    REMOTE = EndpointConfig("pc", "http://192.0.2.7:1/v1", "gemma4:e4b")
+
+    def test_labels(self) -> None:
+        self.assertEqual(endpoint_labels([self.SMALL, self.LARGE]), ["Gemma 4 E2B", "Gemma 4 E4B"])
+        self.assertEqual(
+            endpoint_labels([self.SMALL, self.LARGE, self.REMOTE]),
+            ["Gemma 4 E2B", "Gemma 4 E4B · lokal", "Gemma 4 E4B · pc"],
+        )
+        self.assertEqual(len(endpoint_labels([EndpointConfig("x", "http://x/v1", "m" * 99)])[0]), 28)
+
+    def test_who_answered(self) -> None:
+        endpoints = [self.SMALL, self.LARGE, self.REMOTE]
+        for name, model, expected in (
+            ("lokal", "gemma4:e4b", 1), ("pc", "gemma4:e4b", 2), ("pc", "/models/x.gguf", 2), ("weg", "gemma4:e2b", None),
+        ):  # fmt: skip
+            self.assertEqual(used_endpoint(endpoints, CompletionResult("", name, model)), expected)
+
+    def test_a_chosen_server_is_the_only_one_asked_and_the_config_stays(self) -> None:
+        config = ProofreadConfig(endpoints=[self.SMALL, self.REMOTE], prompt_preset="custom", system_prompt="Nur Kommas.")
+        loaders = preset_loaders("hallo", config)
+        self.assertEqual(loaders.endpoints, (self.SMALL, self.REMOTE))
+        with mock.patch("proofread.popup.check_loader") as check, mock.patch("proofread.popup.format_loader") as split:
+            loaders("custom", self.REMOTE)
+            used = check.call_args.args[1]
+            self.assertEqual((used.endpoints, used.system_prompt), ([self.REMOTE], "Nur Kommas."))
+            loaders("de")
+            used = check.call_args.args[1]
+            self.assertEqual((used.endpoints, used.system_prompt), ([self.SMALL, self.REMOTE], PRESETS["de"]))
+            loaders(None, self.REMOTE)  # nothing but paragraphs was asked for
+            self.assertEqual(split.call_args.args[1].endpoints, [self.REMOTE])
+        self.assertEqual(config.endpoints, [self.SMALL, self.REMOTE])
 
 
 class PersonalDictionaryTests(unittest.TestCase):

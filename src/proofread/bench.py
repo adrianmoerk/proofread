@@ -16,7 +16,7 @@ import time
 
 from .client import Progress, ProofreadClientError, request_correction
 from .config import ProofreadConfig
-from .diff_guard import build_plan, tokenize
+from .diff_guard import build_format_plan, build_plan, tokenize
 
 _WARM_UP_LIMIT_S = 600.0
 
@@ -172,6 +172,9 @@ CASES = (
     # Markdown
     Case("markdown", "de", "# Einkauf\n\n- milch\n- zwei brote", "# Einkauf\n\n- Milch\n- zwei Brote",
          also=("# Einkauf\n\n- Milch\n- Zwei Brote",), bad=("Einkauf\n\nMilch\nZwei Brote",)),
+    Case("markdown", "de", "Bitte mitbringen:\n- zwei stuehle\n- eine lampe", "Bitte mitbringen:\n- zwei Stühle\n- eine Lampe",
+         also=("Bitte mitbringen:\n- Zwei Stühle\n- Eine Lampe",),
+         bad=("Bitte mitbringen: zwei Stühle, eine Lampe", "Bitte mitbringen:\n– zwei Stühle\n– eine Lampe")),
     Case("markdown", "de", "Das ist **sehr** wichtg.", "Das ist **sehr** wichtig."),
     Case("markdown", "en", "- [ ] write teh docs\n- [x] fix the login", "- [ ] write the docs\n- [x] fix the login",
          also=("- [ ] Write the docs\n- [x] Fix the login",)),
@@ -277,6 +280,59 @@ def evaluate_guard(cases: Iterable[Case] = CASES) -> Report:
             wrong = Case(case.category, case.language, case.original, case.original, (case.expected, *case.also))
             report.add(wrong, answer)
     return report
+
+
+# For paragraph breaks: "¶" where one belongs, and what a model wrote instead of only adding them.
+FORMAT_CASES = (
+    (
+        "Hallo zusammen,¶ das Release verschiebt sich, weil im letzten Test noch 2 Fehler aufgetaucht sind. Der erste "
+        "betrifft den Login, der zweite die Suche.¶ Außerdem brauchen wir einen Termin mit dem Kunden. Passt euch der "
+        "3. Mai um 14 Uhr?¶ Viele Grüße Jonas",
+        ("Hallo zusammen,\n\nhier ist eine kurze Zusammenfassung:\n\n- Release verschoben\n- Termin am 3. Mai",),
+    ),
+    (
+        "Yesterday I finished the auth module and opened a pull request. It removes 400 lines of dead code.¶ Today I'll "
+        "start with the rate limiter. The docs are at https://example.org/limits?a=1.¶ One blocker: I still can't reach "
+        "the staging cluster. Mike, can you add me?",
+        ("Sure, Mike can add you!\n\nWhat else do you need?", ""),
+    ),
+    (
+        "Der Server startet nach dem Update auf v2.4.1 nicht mehr. Im Log steht nur, dass Port 8080 belegt ist. Ich habe "
+        "aber keinen Prozess gefunden, der ihn benutzt. Auch ein Neustart hat z. B. nichts geändert.",
+        (),
+    ),
+    ("Ich bin heute etwas später da. Fangt ruhig schon ohne mich an.", ("Ich bin heute etwas später da.\n\nFangt an.",)),
+    (
+        "Für das Release fehlen noch drei Dinge, bitte schaut bis Freitag drauf:\n- Changelog schreiben. Kurz halten. "
+        "Danach prüfen lassen, am besten von jemandem aus dem Team, der nicht daran mitgeschrieben hat.\n- Tests laufen "
+        "lassen",
+        ("Für das Release fehlen noch drei Dinge, bitte schaut bis Freitag drauf:\n\nChangelog schreiben.\n\nKurz halten.",),
+    ),
+)
+
+
+def evaluate_format() -> dict[str, int]:
+    """Check the guard for paragraph breaks: with the perfect answers, and with the wrong ones."""
+    total = {"breaks": 0, "found": 0, "wrong_breaks": 0, "changed_words": 0}
+    for marked, bad in FORMAT_CASES:
+        original = marked.replace("¶", "")
+        perfect = marked.replace("¶ ", "\n\n")
+        wanted = set(_blank_lines(perfect))
+        for answer in (perfect, *bad):
+            result = build_format_plan(original, answer).apply()
+            got = set(_blank_lines(result))
+            if answer == perfect:
+                total["breaks"] += len(wanted)
+                total["found"] += len(got & wanted)
+            total["wrong_breaks"] += len(got - wanted)
+            total["changed_words"] += result.split() != original.split()
+    return total
+
+
+def _blank_lines(text: str) -> list[int]:
+    """How many words come before each blank line."""
+    parts = text.split("\n\n")
+    return [len(" ".join(parts[:count]).split()) for count in range(1, len(parts))]
 
 
 def _print_report(title: str, report: Report) -> None:
@@ -406,14 +462,18 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m proofread.bench", description="Den Schutzfilter ohne Server mit den Beispieltexten prüfen."
     )
     parser.add_argument("--json", dest="as_json", action="store_true", help="Als JSON ausgeben.")
-    report = evaluate_guard()
+    report, paragraphs = evaluate_guard(), evaluate_format()
     if parser.parse_args(argv).as_json:
-        print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+        print(json.dumps({**asdict(report), "format": paragraphs}, ensure_ascii=False, indent=2))
         return 0
     _print_report(f"Schutzfilter mit {len(CASES)} Texten", report)
     for problem in report.problems:
         kind = "falsch geändert" if problem["wrong_applied"] else "zu Unrecht blockiert"
         print(f"- {kind}: {problem['original']!r} -> {problem['result']!r}")
+    print(
+        f"\nAbsätze mit {len(FORMAT_CASES)} Texten: {paragraphs['found']}/{paragraphs['breaks']} gesetzt, "
+        f"{paragraphs['wrong_breaks']} falsch, {paragraphs['changed_words']} Texte mit geänderten Wörtern"
+    )
     return 0
 
 

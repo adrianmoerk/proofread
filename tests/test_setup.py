@@ -70,7 +70,7 @@ class IncludeTests(SetupTestCase):
                 for args in ((), ("--print",), ("--desktop", kind)):
                     code, out, _ = self.proofread("setup-keybinds", *args)
                     self.assertEqual(code, 0)
-                    for mode in ("selection", "field", "quick"):
+                    for mode in ("selection", "field", "quick", "format", "both"):
                         self.assertIn(mode, out)
                     self.assertIn("proofread-desktop", out)
                     self.assertIn(line.format(own=self.config_home / own), out)
@@ -216,7 +216,7 @@ class GnomeTests(SetupTestCase):
         fake = self.gnome(**{f"{MEDIA_KEYS} custom-keybindings": f"['{mine}']"})
         self.assertEqual(self.proofread("setup-keybinds", "--apply", "--yes")[0], 0)
         listed = fake.gsettings[f"{MEDIA_KEYS} custom-keybindings"]
-        self.assertEqual(listed, f"['{mine}', '{PATHS}/proofread-selection/', '{PATHS}/proofread-field/', '{PATHS}/proofread-quick/']")
+        self.assertEqual(listed, f"['{mine}', '{PATHS}/proofread-selection/', '{PATHS}/proofread-field/', '{PATHS}/proofread-quick/', '{PATHS}/proofread-format/', '{PATHS}/proofread-both/']")
         schema = f"{MEDIA_KEYS}.custom-keybinding:{PATHS}/proofread-field/"
         self.assertEqual(fake.gsettings[f"{schema} binding"], "'<Super><Shift>p'")
         self.assertEqual(fake.gsettings[f"{schema} command"], "'proofread-desktop --mode field --settle-ms 200'")
@@ -275,7 +275,7 @@ class ManualTests(SetupTestCase):
                     fake = self.fake(kind)
                     code, out, _ = self.proofread("setup-keybinds", *args)
                     self.assertEqual(code, 0)
-                    for word in (*words, "--mode selection", "--mode field", "--mode quick"):
+                    for word in (*words, "--mode selection", "--mode field", "--mode quick", "--mode format", "--mode both"):
                         self.assertIn(word, out)
                     self.assertEqual([p.name for p in fake.dir.iterdir()], ["bin"])
 
