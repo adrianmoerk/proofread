@@ -265,6 +265,14 @@ Ollama/remote servers). Built automatically via
 [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) or locally with
 `.\packaging\windows\build.ps1`.
 
+## Android
+
+[android](android/README.md) has a native app for Android 8.0 or newer. Select text in any app, tap
+**Proofread** in the toolbar above it, review the changes, and the text is replaced. That works with
+FUTO Keyboard and every other keyboard. The model runs on your computer at home (`proofread-llm`,
+Ollama or LM Studio), over your own network or Tailscale.
+[`.github/workflows/build-android.yml`](.github/workflows/build-android.yml) builds the APK.
+
 ## Privacy and safety
 
 - **Your texts stay on the computer,** unless you enter a server elsewhere. The app talks
